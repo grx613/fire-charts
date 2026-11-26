@@ -17,12 +17,12 @@ the things charting platforms usually keep behind a subscription.
 
 | | |
 |---|---|
-| Tabs | Unlimited tabs, each with its own layout; rename with a double click |
+| Tabs | Up to 40 tabs, each with its own layout; rename with a double click |
 | Layouts | 1, 2 (side by side or stacked) or 4 charts on screen, each with its own symbol and interval |
 | Intervals | 1 min … 1 month — whatever your datafeed offers; history loads as you scroll left |
 | Chart types | Candles, hollow candles, bars, line, area, Heikin Ashi |
 | Scales | Regular, logarithmic, percent |
-| Indicators | 45, no limit per chart, adjustable settings: MA, EMA, SMA, WMA, HMA, VWMA, DEMA, TEMA, Bollinger Bands, Keltner and Donchian channels, Envelopes, Ichimoku, SuperTrend, Parabolic SAR, VWAP, Volume, MACD, RSI, Stochastic, Stochastic RSI, KDJ, CCI, ADX/DMI, ATR, MFI, CMF, OBV, Williams %R, Momentum, ROC, TRIX, Awesome Oscillator, historical volatility and more |
+| Indicators | 45, up to 40 on one chart, adjustable settings: MA, EMA, SMA, WMA, HMA, VWMA, DEMA, TEMA, Bollinger Bands, Keltner and Donchian channels, Envelopes, Ichimoku, SuperTrend, Parabolic SAR, VWAP, Volume, MACD, RSI, Stochastic, Stochastic RSI, KDJ, CCI, ADX/DMI, ATR, MFI, CMF, OBV, Williams %R, Momentum, ROC, TRIX, Awesome Oscillator, historical volatility and more |
 | Drawing tools | 23: trend line, ray, extended line, arrow, horizontal and vertical lines/rays/segments, price line, parallel and price channels, Fibonacci retracement and extension, rectangle, circle, triangle, brush, text, labels, measure |
 | Drawing helpers | Magnet (weak/strong), stay in drawing mode, lock, hide, per-drawing color, undo/redo (Ctrl+Z / Ctrl+Y), Delete |
 | Export | PNG snapshot, CSV of the loaded candles |
@@ -76,12 +76,11 @@ Full reference: [docs/API.md](docs/API.md).
 |---|---|---|
 | Price | Free, with paid tiers for the rest | Free, everything included |
 | Charts per tab | 1 | 1, 2 or 4 |
-| Indicators per chart | 2 | No limit |
-| Intraday intervals | Paid | Included (depends on your data) |
-| Saved layouts | 1 | Unlimited tabs |
-| Drawings per chart | Limited | Unlimited |
+| Indicators per chart | 2 | Up to 40 |
+| Saved layouts | 1 | Up to 40 tabs |
+| Drawings per chart | Limited | Up to 400 per symbol |
 | Data export | Paid | CSV included |
-| Embedding on your site | Attribution or approval required | No conditions |
+| Embedding on your site | Usually branded widgets or a license to request | No conditions |
 | Data | Theirs | Yours |
 
 ## What it is built on
