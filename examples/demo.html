@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fire Charts — demo with generated data</title>
+  <link rel="stylesheet" href="../src/fire-charts.css">
+  <style>
+    html, body { margin: 0; height: 100%; background: #0b0e13; }
+    /* The only layout rule you need: give the container a height */
+    #chart { height: 100vh; border-radius: 0; border: 0; }
+  </style>
+</head>
+<body>
+  <div id="chart"></div>
+  <script src="../vendor/klinecharts.min.js"></script>
+  <script type="module">
+    import { createFireChart } from '../src/fire-charts.js';
+
+    // A datafeed is two functions (search is optional). This one invents
+    // prices so the demo works offline; examples/binance.html uses a real API.
+    const SYMBOLS = {
+      ACME: { name: 'Acme Corp', base: 120 },
+      GLOBEX: { name: 'Globex', base: 48 },
+      INITECH: { name: 'Initech', base: 310 },
+      HOOLI: { name: 'Hooli', base: 955 },
+    };
+    const TF_MS = { '1min': 60e3, '5min': 300e3, '15min': 900e3, '30min': 1800e3, '1h': 3600e3, '4h': 14400e3, '1d': 86400e3, '1w': 604800e3 };
+    const noise = (n) => {
+      const x = Math.sin(n * 12.9898) * 43758.5453;
+      return x - Math.floor(x);
+    };
+    // Price of bar number i: random-access, so paging into history is consistent
+    const price = (base, i, k) => base * Math.exp(0.18 * Math.sin(i / (90 * k)) + 0.07 * Math.sin(i / (17 * k)) + 0.02 * (noise(i) - 0.5));
+
+    const datafeed = {
+      resolveSymbol: async (ref) => (SYMBOLS[ref] ? { ref, sym: ref, name: SYMBOLS[ref].name, tfs: Object.keys(TF_MS), tf: '1d', tag: 'DEMO' } : null),
+      getBars: async ({ symbol, tf, before, limit }) => {
+        const step = TF_MS[tf];
+        const k = Math.max(0.2, Math.sqrt(86400e3 / step) / 6);
+        const end = Math.floor((before ?? Date.now() + step) / step) - 1;
+        const first = Math.floor(Date.UTC(2015, 0, 1) / step);
+        const from = Math.max(first, end - limit + 1);
+        const bars = [];
+        for (let i = from; i <= end; i++) {
+          const base = SYMBOLS[symbol.ref].base;
+          const open = price(base, i - 1, k);
+          const close = price(base, i, k);
+          const high = Math.max(open, close) * (1 + 0.004 * noise(i + 0.5));
+          const low = Math.min(open, close) * (1 - 0.004 * noise(i + 0.7));
+          bars.push({ timestamp: i * step, open, high, low, close, volume: Math.round(1000 + 9000 * noise(i + 0.3)) });
+        }
+        return { bars, more: from > first };
+      },
+      searchSymbols: async (q) =>
+        Object.entries(SYMBOLS)
+          .filter(([ref, s]) => `${ref} ${s.name}`.toLowerCase().includes(q.toLowerCase()))
+          .map(([ref, s]) => ({ ref, name: s.name, tag: 'DEMO' })),
+    };
+
+    window.chart = await createFireChart(document.getElementById('chart'), {
+      datafeed,
+      defaults: ['ACME', 'GLOBEX', 'HOOLI'],
+      locale: (navigator.language || 'en').slice(0, 2),
+      storageKey: 'fire-charts-demo',
+      urlParam: 'symbol',
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fire Charts — live crypto example (public exchange API)</title>
+  <link rel="stylesheet" href="../src/fire-charts.css">
+  <style>
+    html, body { margin: 0; height: 100%; background: #f4f6fa; }
+    #chart { height: 100vh; border-radius: 0; border: 0; }
+  </style>
+</head>
+<body>
+  <div id="chart"></div>
+  <script src="../vendor/klinecharts.min.js"></script>
+  <script type="module">
+    import { createFireChart } from '../src/fire-charts.js';
+
+    // Real data from a public REST endpoint (no key). Check the terms of the
+    // API you use; this file only shows how a datafeed maps onto one.
+    const API = 'https://api.binance.com/api/v3';
+    const TF = { '1min': '1m', '5min': '5m', '15min': '15m', '30min': '30m', '1h': '1h', '4h': '4h', '1d': '1d', '1w': '1w', '1mo': '1M' };
+    const PAIRS = { BTCUSDT: 'Bitcoin', ETHUSDT: 'Ethereum', SOLUSDT: 'Solana', BNBUSDT: 'BNB', XRPUSDT: 'XRP', DOGEUSDT: 'Dogecoin', ADAUSDT: 'Cardano', TONUSDT: 'Toncoin' };
+
+    const datafeed = {
+      resolveSymbol: async (ref) => (/^[A-Z0-9]{5,20}$/.test(ref) ? { ref, sym: ref.replace(/USDT$/, ''), name: PAIRS[ref] || ref, tfs: Object.keys(TF), tf: '1h', tag: 'USDT' } : null),
+      getBars: async ({ symbol, tf, before, limit }) => {
+        const n = Math.min(1000, limit);
+        const url = `${API}/klines?symbol=${symbol.ref}&interval=${TF[tf]}&limit=${n}${before ? `&endTime=${before - 1}` : ''}`;
+        const rows = await (await fetch(url)).json();
+        if (!Array.isArray(rows)) throw new Error('no data');
+        return {
+          bars: rows.map((r) => ({ timestamp: r[0], open: +r[1], high: +r[2], low: +r[3], close: +r[4], volume: +r[5] })),
+          more: rows.length === n,
+        };
+      },
+      searchSymbols: async (q) =>
+        Object.entries(PAIRS)
+          .filter(([ref, name]) => `${ref} ${name}`.toLowerCase().includes(q.toLowerCase()))
+          .map(([ref, name]) => ({ ref, name, tag: 'USDT' })),
+    };
+
+    window.chart = await createFireChart(document.getElementById('chart'), {
+      datafeed,
+      defaults: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
+      theme: 'light',
+      storageKey: 'fire-charts-binance',
+      // Faster refresh of the last candle: every 5 s intraday
+      poll: { intraday: 5000, daily: 30000 },
+    });
+  </script>
+</body>
+</html>
