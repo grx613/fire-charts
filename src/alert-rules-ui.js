@@ -1,0 +1,698 @@
+// Fire Charts — alerts on indicators and drawings: the interface. It belongs
+// to the alerts module (features/alerts.js), which loads this file on demand —
+// when the user opens such an alert or already has one — so a visitor who
+// only looks at the chart never downloads it. Here: the two forms (an
+// indicator, a drawing), the rows of the alerts window, the marks on the
+// chart, and keeping an alert with the drawing it was set on.
+//
+// The condition itself — its shape, its check, the calculations — is
+// alert-rules.js: pure functions the host's server runs too. Where the alerts
+// are kept and who checks them while the page is closed is the host's
+// business (docs/API.md, "Alerts by a rule"): this file only builds a rule
+// and hands it to the provider.
+//
+// A rule alert as this file keeps it:
+//   { id, ref, tf, rule, every, intra, note, on, fired, ended }
+// tf — the interval it is counted on (the interval of the chart it was set
+// on); every — fires every time, not once; intra — counts the bar still in
+// progress; fired / ended — time in ms once it triggered or was taken off.
+import * as R from './alert-rules.js';
+import { INTERVALS } from './calc.js';
+import { sameFigure } from './features/alerts.js';
+import strings from './alert-rules.i18n.js';
+
+export { strings };
+/** Chart types an indicator is counted on the way the chart draws it. */
+export const RULE_CHART_TYPES = ['candle', 'hollow', 'bars', 'line', 'area', 'heikin'];
+const NOTE_MAX = 120;
+const PATH = 'fcAlertPath';
+const MARK = 'fcAlertMark';
+const cleanNote = (s) => String(s ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, NOTE_MAX);
+const stamp = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null);
+
+/** A rule alert from whatever the provider gave — or null for junk. */
+export function cleanRuleAlert(raw, ref = '') {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = typeof raw.id === 'string' || typeof raw.id === 'number' ? String(raw.id).slice(0, 64) : '';
+  const rule = R.cleanRule(raw.rule);
+  if (!id || !rule || !INTERVALS.includes(raw.tf)) return null;
+  return { id, ref: typeof raw.ref === 'string' && raw.ref ? raw.ref : ref, tf: raw.tf, rule, every: Boolean(raw.every), intra: Boolean(raw.intra), note: cleanNote(raw.note), on: raw.on !== false, fired: stamp(raw.fired), ended: stamp(raw.ended) };
+}
+
+/** A drawing as a rule sees it: the name and as many points as the tool has. */
+export function figureOf(drawing) {
+  const def = Object.hasOwn(R.FIGURES, drawing?.n) ? R.FIGURES[drawing.n] : null;
+  const p = Array.isArray(drawing?.p) ? drawing.p.slice(0, def?.points || 0).map((pt) => [pt?.[0] ?? null, pt?.[1] ?? null]) : [];
+  return def && p.length === def.points ? { n: drawing.n, p } : null;
+}
+/**
+ * What happened to the drawings an alert may stand on, between two saved lists
+ * of a symbol: [{ from, to }] — `from` is a drawing that is no longer there,
+ * `to` — the drawing it became (it was moved), or null (it was removed). A
+ * drawing is "moved" when exactly one drawing of the same tool disappeared and
+ * exactly one appeared.
+ */
+export function drawingChanges(prev, next) {
+  const key = (d) => JSON.stringify([d?.n, d?.p]);
+  const after = new Set((next || []).map(key));
+  const before = new Set((prev || []).map(key));
+  const gone = (prev || []).filter((d) => !after.has(key(d)));
+  const come = (next || []).filter((d) => !before.has(key(d)));
+  return gone.map((from) => {
+    const same = come.filter((d) => d.n === from.n);
+    const lost = gone.filter((d) => d.n === from.n);
+    return { from, to: same.length === 1 && lost.length === 1 ? same[0] : null };
+  });
+}
+
+/** The bars a host checks a rule on: the last ones, as many as a fresh chart loads. */
+export const ruleBars = (bars) => (bars.length > R.RULE_LIMITS.bars ? bars.slice(-R.RULE_LIMITS.bars) : bars);
+
+/** A value of an indicator as a short number. */
+export function shortNumber(v) {
+  const a = Math.abs(Number(v));
+  if (!Number.isFinite(a)) return '—';
+  return String(Number(Number(v).toFixed(a >= 1000 ? 0 : a >= 100 ? 1 : a >= 1 ? 2 : a >= 0.01 ? 4 : 6)));
+}
+
+/**
+ * Where the mark of an alert on a drawing goes, in pixels of the pane: the
+ * lines to draw and the place of the bell. `c` — the points of the figure on
+ * screen, `def` — its entry in FIGURES, width / height — the pane. A linked
+ * drawing is on the chart itself, so only what it does not show is drawn: the
+ * continuation of a segment. An alert whose drawing is gone is drawn whole.
+ */
+export function pathFigures(def, c, width, height, linked = false) {
+  const lines = [];
+  let bell = null;
+  const clampX = (x) => Math.max(0, Math.min(width, x));
+  // The right edge of a wide pane belongs to the labels of price levels (other modules pin them
+  // there): the bell stands to the left of that column
+  const edge = width - (width >= 460 ? 150 : 24);
+  if (def.box) {
+    if (c.length < 2) return { lines, bell };
+    const [x0, x1] = [Math.min(c[0].x, c[1].x), Math.max(c[0].x, c[1].x)];
+    const [y0, y1] = [Math.min(c[0].y, c[1].y), Math.max(c[0].y, c[1].y)];
+    if (!linked) lines.push([{ x: x0, y: y0 }, { x: x1, y: y0 }], [{ x: x1, y: y0 }, { x: x1, y: y1 }], [{ x: x1, y: y1 }, { x: x0, y: y1 }], [{ x: x0, y: y1 }, { x: x0, y: y0 }]);
+    bell = { x: Math.min(edge, x1 - 11), y: y0 };
+  } else if (def.flat) {
+    const y = c[0].y;
+    let from = 0;
+    let to = width;
+    if (def.reach === 'right') from = Math.min(...c.map((p) => p.x));
+    else if (def.reach === 'ray') {
+      if (c.length > 1 && c[0].x < c[1].x) from = c[0].x;
+      else to = c[0].x;
+    }
+    if (!linked) lines.push([{ x: clampX(from), y }, { x: clampX(to), y }]);
+    // A horizontal segment is watched to the right of its end as well
+    else if (def.reach === 'right' && c.length > 1) lines.push([{ x: clampX(Math.max(c[0].x, c[1].x)), y }, { x: width, y }]);
+    bell = { x: Math.min(edge, clampX(to) - 11), y };
+  } else {
+    if (c.length < 2 || c[0].x === c[1].x) return { lines, bell };
+    const k = (c[1].y - c[0].y) / (c[1].x - c[0].x);
+    const at = (x, shift = 0) => c[0].y + k * (x - c[0].x) + shift;
+    let from = 0;
+    let to = width;
+    if (def.reach === 'right') from = Math.min(c[0].x, c[1].x);
+    else if (def.reach === 'ray') {
+      if (c[1].x > c[0].x) from = c[0].x;
+      else to = c[0].x;
+    }
+    if (def.kind === 'line') {
+      if (!linked) lines.push([{ x: clampX(from), y: at(clampX(from)) }, { x: clampX(to), y: at(clampX(to)) }]);
+      else if (def.reach === 'right') lines.push([{ x: clampX(Math.max(c[0].x, c[1].x)), y: at(clampX(Math.max(c[0].x, c[1].x))) }, { x: width, y: at(width) }]);
+      const bx = Math.min(edge, clampX(to) - 11);
+      bell = { x: bx, y: at(bx) };
+    } else {
+      if (c.length < 3) return { lines, bell };
+      const d = c[2].y - at(c[2].x);
+      const shifts = def.mirror ? [-Math.abs(d), Math.abs(d)] : [Math.min(0, d), Math.max(0, d)];
+      if (!linked) for (const s of shifts) lines.push([{ x: 0, y: at(0, s) }, { x: width, y: at(width, s) }]);
+      bell = { x: edge, y: at(edge, shifts[0]) };
+    }
+  }
+  if (bell && !(bell.y >= 9 && bell.y <= height - 9 && bell.x >= 9)) bell = null;
+  return { lines, bell };
+}
+
+/** Styles of the forms and rows of this file: injected once per page when it is first used. */
+export const css = `
+.fc-alerts-rule-row span { white-space: normal; }
+.fc-pop.fc-dialog.fc-alerts-rule { width: min(420px, calc(100% - 24px)); gap: 8px; padding: 12px; overflow-y: auto; }
+.fc-alerts-form { display: flex; flex-direction: column; gap: 6px; }
+.fc-alerts-form .fc-in { margin: 0; min-width: 0; }
+.fc-alerts-f { display: grid; grid-template-columns: 110px 1fr; align-items: center; gap: 8px; }
+.fc-alerts-f[hidden], .fc-alerts-range[hidden] { display: none; }
+.fc-alerts-f > span { color: var(--fc-muted); }
+.fc-alerts-range { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.fc-alerts-range .fc-alerts-f { grid-template-columns: auto 1fr; }
+.fc-alerts-info { font-size: 12px; line-height: 1.4; }
+.fc-alerts-form .fc-alerts-add { align-self: stretch; }
+@media (max-width: 640px) {
+  .fc-alerts-f { grid-template-columns: 96px 1fr; }
+}`;
+
+// Engines that already have the overlay templates of this file
+const registered = new WeakSet();
+/** A pane of a small chart (a layout of many charts): marks are drawn without their bells there. */
+export const smallPane = (bounding) => bounding.width < 300;
+
+export function setupRules(ctx, base) {
+  const { ui, K } = ctx;
+  if (typeof document !== 'undefined' && !document.getElementById('fc-css-alert-rules')) {
+    const st = document.createElement('style');
+    st.id = 'fc-css-alert-rules';
+    if (ctx.opts?.nonce) st.nonce = ctx.opts.nonce;
+    st.textContent = css;
+    document.head.appendChild(st);
+  }
+  const over = ctx.opts?.strings || {};
+  const T = (s) => over[s] ?? strings[ctx.lang]?.[s] ?? ctx.T(s);
+  const fill = (text, vars) => text.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? vars[k] : m));
+  const { entryOf, toast, failText } = base;
+  const tfName = (tf) => ctx.L?.tfShort?.[tf] || ctx.L?.tf?.[tf] || tf;
+  const toolTitle = (name) => ctx.tools.list().find((x) => x.name === name)?.title || name;
+
+  // ---------------------------------------------------------------- data
+  // ref → clean rule alerts, rebuilt from what the base module read from the provider
+  const cache = new Map();
+  function listOf(ref) {
+    const raw = entryOf(ref).rules;
+    const hit = cache.get(ref);
+    if (hit && hit.raw === raw) return hit.list;
+    const list = raw.map((x) => cleanRuleAlert(x, ref)).filter(Boolean);
+    cache.set(ref, { raw, list });
+    return list;
+  }
+  const put = (ref, list) => {
+    entryOf(ref).rules = list;
+    cache.delete(ref);
+    base.drawRef(ref);
+  };
+  // cell → alert id → the overlays that mark it on that chart
+  const marks = new WeakMap();
+  const pointsOf = (fig) => fig.p.map(([timestamp, value]) => ({ ...(timestamp !== null ? { timestamp } : {}), value }));
+  // A drawing with an alert was moved: its mark moves in place. Redrawing the whole group of
+  // overlays would take the selection off the drawing the user still holds
+  function moveMarks(a) {
+    let moved = true;
+    for (const cell of ctx.cells()) {
+      if (cell.st.ref !== a.ref || cell.st.tf !== a.tf) continue;
+      const ids = marks.get(cell)?.get(a.id);
+      if (!ids?.length) moved = false;
+      else for (const id of ids) cell.chart.overrideOverlay({ id, points: pointsOf(a.rule.fig) });
+    }
+    return moved;
+  }
+  const isLog = (cell) => ctx.pipe('scale', cell.st.scale, cell) === 'log';
+  const barsOf = (cell) => ruleBars(cell.raw || []);
+  const drawingsOf = (ref) => ctx.state.draw?.[ref] || [];
+  const live = (a) => !a.fired && !a.ended;
+
+  // May an alert by a rule be set on this chart right now; says why not
+  function allowed(cell) {
+    const e = entryOf(cell.st.ref);
+    if (!e.can.ok) return base.deny(e.can), false;
+    if (base.heldAt(cell) !== null) return toast(T('Alerts cannot be set during a replay'), { err: true }), false;
+    if (!e.caps.ok || !e.caps.intervals.includes(cell.st.tf)) return toast(T('Alerts on indicators and drawings are not available on this interval'), { err: true }), false;
+    if (!RULE_CHART_TYPES.includes(cell.st.type)) return toast(T('Alerts on indicators and drawings work on candles, bars, line, area and Heikin Ashi charts'), { err: true }), false;
+    return true;
+  }
+
+  async function create(cell, spec) {
+    const ref = cell.st.ref;
+    try {
+      const made = cleanRuleAlert(await base.api.create({ ref, ...spec }), ref);
+      if (!made) throw new Error('alert');
+      put(ref, [...entryOf(ref).rules.filter((x) => String(x?.id) !== made.id), made]);
+      toast(`${T('Alert added')}: ${base.symOf(cell)} · ${tfName(made.tf)} · ${describe(made.rule)}`);
+      ctx.emit('alerts:create', { ...made });
+      return made;
+    } catch (err) {
+      toast(failText(err, T('Could not save the alert')), { err: true });
+      return null;
+    }
+  }
+  async function change(a, patch) {
+    try {
+      const got = cleanRuleAlert(await base.api.update(a.id, patch, { ...a }), a.ref);
+      if (!got) throw new Error('alert');
+      const next = entryOf(a.ref).rules.map((x) => (String(x?.id) === a.id ? got : x));
+      // Only the place of the drawing changed: the mark follows without a redraw of the chart's alerts
+      if (Object.keys(patch).length === 1 && patch.rule && got.rule.t === 'draw' && Boolean(got.rule.log) === Boolean(a.rule.log) && moveMarks(got)) {
+        entryOf(a.ref).rules = next;
+        cache.delete(a.ref);
+        base.sync();
+      } else put(a.ref, next);
+      ctx.emit('alerts:update', { ...got });
+      return got;
+    } catch (err) {
+      toast(failText(err, T('Could not save the alert')), { err: true });
+      return null;
+    }
+  }
+  async function drop(a, quiet = false) {
+    const before = entryOf(a.ref).rules;
+    put(a.ref, before.filter((x) => String(x?.id) !== a.id));
+    try {
+      await base.api.remove(a.id, { ...a });
+      ctx.emit('alerts:remove', { ...a });
+      return true;
+    } catch (err) {
+      put(a.ref, before);
+      if (!quiet) toast(failText(err, T('Could not save the alert')), { err: true });
+      return false;
+    }
+  }
+
+  // ---------------------------------------------------------------- words
+  const sideName = (o) => (o.k === 'price' ? T('Price') : R.operandLabel(o));
+  // The condition in words: "Trend line: price crosses the line upward", "RSI 14 crosses above 70"
+  function describe(rule) {
+    if (rule.t === 'draw') {
+      const phrase = { up: T('price crosses the line upward'), down: T('price crosses the line downward'), any: T('price crosses the line'), enter: T('price moves inside'), exit: T('price moves outside'), exitUp: T('price breaks out upward'), exitDown: T('price breaks out downward') }[rule.op];
+      return `${toolTitle(rule.fig.n)}: ${phrase || rule.op}`;
+    }
+    const a = sideName(rule.a);
+    if (rule.op === 'enter') return fill(T('{a} enters the range {lo} – {hi}'), { a, lo: shortNumber(rule.lo), hi: shortNumber(rule.hi) });
+    if (rule.op === 'exit') return fill(T('{a} leaves the range {lo} – {hi}'), { a, lo: shortNumber(rule.lo), hi: shortNumber(rule.hi) });
+    if (rule.b.k === 'price') return fill(rule.op === 'up' ? T('{a} crosses above the price') : rule.op === 'down' ? T('{a} crosses below the price') : T('{a} crosses the price'), { a });
+    const b = rule.b.k === 'num' ? shortNumber(rule.b.v) : R.operandLabel(rule.b);
+    return fill(rule.op === 'up' ? T('{a} crosses above {b}') : rule.op === 'down' ? T('{a} crosses below {b}') : T('{a} crosses {b}'), { a, b });
+  }
+  const modes = (a) => [a.every ? T('every time') : '', a.intra ? T('within the bar') : ''].filter(Boolean);
+
+  // ---------------------------------------------------------------- forms
+  const field = (label, control) => {
+    const row = ui.el('label', 'fc-alerts-f');
+    row.appendChild(ui.el('span', '', ui.esc(label)));
+    row.appendChild(control);
+    return row;
+  };
+  const select = (options, value) => {
+    const s = ui.el('select', 'fc-in');
+    for (const [v, text] of options) {
+      const o = ui.el('option');
+      o.value = v;
+      o.textContent = text;
+      s.appendChild(o);
+    }
+    if (value !== undefined) s.value = value;
+    return s;
+  };
+  const number = (value = '') => {
+    const i = ui.el('input', 'fc-in');
+    i.type = 'text';
+    i.inputMode = 'decimal';
+    i.autocomplete = 'off';
+    i.value = value;
+    return i;
+  };
+  const parse = (input) => {
+    const v = Number(String(input.value).replace(/\s+/g, '').replace(',', '.'));
+    return String(input.value).trim() !== '' && Number.isFinite(v) ? v : null;
+  };
+  const when = (ts, tf) => {
+    const d = new Date(ts);
+    const date = `${String(d.getUTCDate()).padStart(2, '0')}.${String(d.getUTCMonth() + 1).padStart(2, '0')}.${d.getUTCFullYear()}`;
+    if (['1d', '1w', '1mo'].includes(tf)) return date;
+    const local = new Date(ts);
+    return `${String(local.getDate()).padStart(2, '0')}.${String(local.getMonth() + 1).padStart(2, '0')} ${String(local.getHours()).padStart(2, '0')}:${String(local.getMinutes()).padStart(2, '0')}`;
+  };
+  // What every form ends with: how often, on which bar, a note, what the rule would have done, the button
+  function tail(box, cell, getRule, { every = false, intra = false, note = '', submit = T('Add alert') } = {}) {
+    const everySel = select([['0', T('Once')], ['1', T('Every time (at most once per bar)')]], every ? '1' : '0');
+    const intraSel = select([['0', T('When the bar closes')], ['1', T('Within the bar')]], intra ? '1' : '0');
+    const noteIn = ui.el('input', 'fc-in');
+    noteIn.type = 'text';
+    noteIn.maxLength = NOTE_MAX;
+    noteIn.value = note;
+    noteIn.placeholder = T('Note (optional)');
+    noteIn.setAttribute('aria-label', T('Note (optional)'));
+    const info = ui.el('p', 'fc-alerts-msg fc-alerts-info');
+    const go = ui.btn('fc-tb fc-alerts-add', ui.esc(submit));
+    go.type = 'submit';
+    box.append(field(T('Trigger'), everySel), field(T('Count it'), intraSel), noteIn, info, go);
+    // "Now" and "what it would have done on the bars of the chart" — by the very functions a server checks with
+    const refresh = () => {
+      const { rule, error } = getRule();
+      const lines = [`${T('It is counted on the interval of this chart')}: ${tfName(cell.st.tf)}`];
+      if (rule) {
+        try {
+          const bars = barsOf(cell);
+          const now = R.watched(rule, bars, cell.st.tf);
+          if (now && rule.t === 'ind') lines.push(`${T('Now')}: ${sideName(rule.a)} = ${rule.a.k === 'price' ? base.fmt(now.x, cell) : shortNumber(now.x)}`);
+          const hits = R.occurrences(rule, bars, cell.st.tf, R.closedCount(bars, cell.st.tf));
+          lines.push(hits.length ? fill(T('Triggers on the bars of the chart: {n}, the last one {when}'), { n: hits.length, when: when(hits[hits.length - 1].at, cell.st.tf) }) : T('On the bars of the chart it would not have triggered once'));
+        } catch {
+          // an indicator with odd parameters may fail on these bars: the form still works, the host has the last word
+        }
+        if (rule.t === 'draw' && rule.fig.n === 'segment') lines.push(T('A trend line is watched along its continuation to the right too'));
+      } else if (error) lines.push(error);
+      info.textContent = lines.join(' · ');
+    };
+    return { refresh, spec: () => ({ every: everySel.value === '1', intra: intraSel.value === '1', note: cleanNote(noteIn.value) }), go };
+  }
+
+  // Indicators of the chart an alert can be set on: the engine's and the library's own
+  function alertable(cell) {
+    const seen = new Set();
+    const out = [];
+    for (const ind of cell.chart.getIndicators?.() || []) {
+      if (!R.indicatorKnown(ind?.name)) continue;
+      const p = R.indicatorParams(ind.name, ind.calcParams);
+      const key = `${ind.name}|${p.join(',')}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ n: ind.name, p, lines: R.indicatorLines(ind.name, p), pane: ind.paneId || '' });
+    }
+    return out;
+  }
+
+  function openIndicator(cell, picked = null) {
+    if (!cell || !allowed(cell)) return;
+    const inds = alertable(cell);
+    if (picked && !R.indicatorKnown(picked.name)) return toast(T('There is no alert for this indicator yet'), { err: true });
+    if (!inds.length) return toast(T('Add an indicator to the chart first'), { err: true });
+    const ha = cell.st.type === 'heikin';
+    ui.openDialog('fc-alerts-rule', (box) => {
+      box.appendChild(ui.el('div', 'fc-alerts-h', `<b>${ui.esc(T('Alert on an indicator'))}</b><span>${ui.esc(`${base.symOf(cell)} · ${tfName(cell.st.tf)}`)}</span>`));
+      const form = ui.el('form', 'fc-alerts-form');
+      const start = picked ? inds.findIndex((x) => x.n === picked.name && x.p.join(',') === R.indicatorParams(picked.name, picked.calcParams).join(',')) : 0;
+      const label = (x) => `${x.n}${x.p.length ? ` (${x.p.join(', ')})` : ''}`;
+      const indSel = select(inds.map((x, i) => [String(i), label(x)]), String(Math.max(0, start)));
+      const lineSel = select([]);
+      const opSel = select([['up', T('crosses above')], ['down', T('crosses below')], ['any', T('crosses (either way)')], ['enter', T('enters the range')], ['exit', T('leaves the range')]], 'up');
+      const withSel = select([]);
+      const valueIn = number();
+      const loIn = number();
+      const hiIn = number();
+      const withRow = field(T('Compare with'), withSel);
+      const valueRow = field(T('Value'), valueIn);
+      const rangeRow = ui.el('div', 'fc-alerts-range');
+      rangeRow.append(field(T('From'), loIn), field(T('To'), hiIn));
+      const operand = (i, l) => ({ k: 'ind', n: inds[i].n, p: inds[i].p, l });
+      // Everything the left side may be compared with: a number, the price, any other line on the chart
+      const others = () => {
+        const left = lineSel.value;
+        const out = left === 'price' ? [] : [['num', T('a value')], ['price', T('the price')]];
+        inds.forEach((x, i) => x.lines.forEach(([l]) => {
+          if (!(left !== 'price' && String(i) === indSel.value && l === left)) out.push([`${i}:${l}`, R.operandLabel(operand(i, l))]);
+        }));
+        return out;
+      };
+      const fillSelect = (sel, options, keep) => {
+        sel.textContent = '';
+        for (const [v, text] of options) {
+          const o = ui.el('option');
+          o.value = v;
+          o.textContent = text;
+          sel.appendChild(o);
+        }
+        sel.value = options.some(([v]) => v === keep) ? keep : options[0]?.[0] ?? '';
+      };
+      const current = (o) => {
+        const now = R.watched({ t: 'ind', op: 'up', a: o, b: { k: 'num', v: 0 }, ...(ha ? { ha: 1 } : {}) }, barsOf(cell), cell.st.tf);
+        return now ? now.x : null;
+      };
+      const syncLines = () => {
+        const x = inds[Number(indSel.value)];
+        fillSelect(lineSel, [...x.lines.map(([l]) => [l, R.operandLabel(operand(Number(indSel.value), l))]), ['price', T('Price')]], lineSel.value);
+      };
+      const syncRows = (prefill = false) => {
+        const price = lineSel.value === 'price';
+        // The price against a range is a matter of two price alerts
+        for (const o of opSel.children) if (o.value === 'enter' || o.value === 'exit') o.disabled = price;
+        if (price && (opSel.value === 'enter' || opSel.value === 'exit')) opSel.value = 'up';
+        const range = opSel.value === 'enter' || opSel.value === 'exit';
+        fillSelect(withSel, others(), withSel.value);
+        withRow.hidden = range;
+        valueRow.hidden = range || withSel.value !== 'num';
+        rangeRow.hidden = !range;
+        if (prefill && !price) {
+          const v = current(operand(Number(indSel.value), lineSel.value));
+          if (v !== null) valueIn.value = shortNumber(v);
+        }
+      };
+      const getRule = () => {
+        const i = Number(indSel.value);
+        const a = lineSel.value === 'price' ? { k: 'price' } : operand(i, lineSel.value);
+        let raw;
+        if (opSel.value === 'enter' || opSel.value === 'exit') {
+          const lo = parse(loIn);
+          const hi = parse(hiIn);
+          if (lo === null || hi === null) return { rule: null, error: T('Enter a number') };
+          if (!(lo < hi)) return { rule: null, error: T('The lower bound must be below the upper one') };
+          raw = { t: 'ind', op: opSel.value, a, lo, hi };
+        } else {
+          let b;
+          if (withSel.value === 'num') {
+            const v = parse(valueIn);
+            if (v === null) return { rule: null, error: T('Enter a number') };
+            b = { k: 'num', v };
+          } else if (withSel.value === 'price') b = { k: 'price' };
+          else {
+            const [j, l] = withSel.value.split(':');
+            b = operand(Number(j), l);
+          }
+          raw = { t: 'ind', op: opSel.value, a, b };
+        }
+        if (ha) raw.ha = 1;
+        const rule = R.cleanRule(raw);
+        return rule ? { rule } : { rule: null, error: T('Enter a number') };
+      };
+      form.append(field(T('Indicator'), indSel), field(T('Line'), lineSel), field(T('Condition'), opSel), withRow, valueRow, rangeRow);
+      // By default an indicator is judged by the bars that are complete
+      const end = tail(form, cell, getRule);
+      syncLines();
+      syncRows(true);
+      end.refresh();
+      indSel.addEventListener('change', () => {
+        syncLines();
+        syncRows(true);
+        end.refresh();
+      });
+      lineSel.addEventListener('change', () => {
+        syncRows(true);
+        end.refresh();
+      });
+      for (const node of [opSel, withSel]) node.addEventListener('change', () => {
+        syncRows();
+        end.refresh();
+      });
+      for (const node of [valueIn, loIn, hiIn]) node.addEventListener('input', end.refresh);
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const { rule, error } = getRule();
+        if (!rule) return toast(error || T('Enter a number'), { err: true });
+        end.go.disabled = true;
+        const made = await create(cell, { tf: cell.st.tf, rule, ...end.spec() });
+        end.go.disabled = false;
+        if (made) ui.closePop();
+      });
+      box.appendChild(form);
+    });
+  }
+
+  function openDrawing(cell, drawing) {
+    if (!cell || !allowed(cell)) return;
+    const fig = figureOf(drawing);
+    const log = isLog(cell);
+    const geo = fig ? R.figureAt(fig, barsOf(cell), cell.st.tf, log) : null;
+    if (!geo) return toast(T('An alert cannot follow this drawing'), { err: true });
+    if (geo.to !== null && barsOf(cell).length - 1 > geo.to) return toast(T('The drawing is entirely in the past: the price can no longer cross it'), { err: true });
+    const mine = listOf(cell.st.ref).filter((a) => live(a) && a.tf === cell.st.tf && a.rule.t === 'draw' && sameFigure(a.rule.fig, drawing));
+    ui.openDialog('fc-alerts-rule', (box) => {
+      box.appendChild(ui.el('div', 'fc-alerts-h', `<b>${ui.esc(T('Alert on a drawing'))}</b><span>${ui.esc(`${base.symOf(cell)} · ${tfName(cell.st.tf)} · ${toolTitle(fig.n)}`)}</span>`));
+      // The alerts this drawing already has on this interval
+      const have = box.appendChild(ui.el('div', 'fc-alerts-list'));
+      for (const a of mine) have.appendChild(rowOf(a, cell, () => ui.closePop()));
+      const form = ui.el('form', 'fc-alerts-form');
+      const opSel = select(
+        geo.kind === 'line'
+          ? [['any', T('price crosses the line')], ['up', T('price crosses the line upward')], ['down', T('price crosses the line downward')]]
+          : [['exit', T('price moves outside')], ['exitUp', T('price breaks out upward')], ['exitDown', T('price breaks out downward')], ['enter', T('price moves inside')]]
+      );
+      const getRule = () => {
+        const rule = R.cleanRule({ t: 'draw', op: opSel.value, fig, ...(log ? { log: 1 } : {}) });
+        return rule ? { rule } : { rule: null, error: T('An alert cannot follow this drawing') };
+      };
+      form.appendChild(field(T('Condition'), opSel));
+      // The price against a line is watched as it moves: within the bar
+      const end = tail(form, cell, getRule, { intra: true });
+      end.refresh();
+      opSel.addEventListener('change', end.refresh);
+      form.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        const { rule, error } = getRule();
+        if (!rule) return toast(error, { err: true });
+        end.go.disabled = true;
+        const made = await create(cell, { tf: cell.st.tf, rule, ...end.spec() });
+        end.go.disabled = false;
+        if (made) ui.closePop();
+      });
+      box.appendChild(form);
+    });
+  }
+
+  // ---------------------------------------------------------------- rows of the alerts window
+  function rowOf(a, cell, after = () => {}) {
+    const kind = a.fired ? 'fired' : a.ended ? 'ended' : a.on ? 'on' : 'off';
+    const row = ui.el('div', `fc-alerts-row fc-alerts-rule-row${kind === 'on' ? '' : ' fc-alerts-idle'}`);
+    row.dataset.id = a.id;
+    const state = kind === 'fired' ? T('Triggered') : kind === 'ended' ? T('Ended') : kind === 'off' ? T('Paused') : '';
+    const text = [tfName(a.tf), describe(a.rule), ...modes(a), state, a.note].filter(Boolean).join(' · ');
+    row.innerHTML = `${kind === 'fired' || kind === 'ended' ? base.ICON.done : kind === 'off' ? base.ICON.off : base.ICON.bell}<span title="${ui.esc(text)}">${ui.esc(text)}</span>`;
+    if (kind === 'on' || kind === 'off') {
+      const caps = entryOf(a.ref).caps;
+      // A manual check exists only where the host checks nothing by itself (a test server)
+      if (caps.test && typeof base.host?.test === 'function' && kind === 'on') {
+        const probe = ui.btn('fc-ib', base.ICON.play, T('Check on the last 50 bars (test servers only)'));
+        probe.addEventListener('click', async () => {
+          probe.disabled = true;
+          try {
+            // The host says whether the check fired the alert: an "every time" alert stays active after it
+            const got = await base.host.test(a.id, 50, { ...a });
+            toast(got?.fired ? T('Checked: it has triggered') : T('Checked: nothing to trigger on the last bars'));
+            await base.load(a.ref, true);
+          } catch (err) {
+            toast(failText(err, T('Could not save the alert')), { err: true });
+          }
+          probe.disabled = false;
+        });
+        row.appendChild(probe);
+      }
+      const edit = ui.btn('fc-ib', base.ICON.note, T('Edit note'));
+      edit.addEventListener('click', async () => {
+        const v = prompt(T('Note'), a.note || '');
+        if (v !== null && cleanNote(v) !== a.note) await change(a, { note: cleanNote(v) });
+      });
+      const sw = ui.btn('fc-ib', a.on ? base.ICON.pause : base.ICON.play, a.on ? T('Pause') : T('Resume'));
+      sw.addEventListener('click', () => change(a, { on: !a.on }));
+      row.append(edit, sw);
+    }
+    const del = ui.btn('fc-ib', ui.icons.trash, T('Delete'));
+    del.addEventListener('click', async () => {
+      await drop(a);
+      after();
+    });
+    row.appendChild(del);
+    return row;
+  }
+  // Rule alerts of the symbol for the window of the bell button: the ones of this interval first
+  const rows = (cell) => listOf(cell.st.ref).slice().sort((x, y) => Number(!live(x)) - Number(!live(y)) || Number(x.tf !== cell.st.tf) - Number(y.tf !== cell.st.tf)).map((a) => rowOf(a, cell));
+
+  // ---------------------------------------------------------------- marks on the chart
+  // The templates are registered once per page and serve every terminal on it: all they
+  // need comes with the overlay (extendData)
+  if (!registered.has(K)) {
+    registered.add(K);
+    const badge = (figures, d, at) => {
+      const size = base.BELL_SIZE;
+      const half = size / 2;
+      figures.push({ type: 'rect', ignoreEvent: true, attrs: { x: at.x - half, y: at.y - half, width: size, height: size }, styles: { style: 'fill', color: d.bg, borderRadius: 4 } });
+      figures.push({ type: 'path', ignoreEvent: true, attrs: { path: d.kind === 'done' ? base.CHECK : base.BELL, x: at.x - half + 1, y: at.y - half + 1, width: 16, height: 16 }, styles: { style: 'stroke', color: d.color, lineWidth: 1.4 } });
+      if (d.kind === 'off') figures.push({ type: 'path', ignoreEvent: true, attrs: { path: base.SLASH, x: at.x - half + 1, y: at.y - half + 1, width: 16, height: 16 }, styles: { style: 'stroke', color: d.color, lineWidth: 1.4 } });
+    };
+    K.registerOverlay({
+      name: PATH,
+      totalStep: 4,
+      needDefaultPointFigure: false,
+      needDefaultXAxisFigure: false,
+      needDefaultYAxisFigure: false,
+      createPointFigures: ({ overlay, coordinates, bounding }) => {
+        const d = overlay.extendData || {};
+        const def = R.FIGURES[d.fig];
+        if (!def || !coordinates.length) return [];
+        const { lines, bell } = pathFigures(def, coordinates, bounding.width, bounding.height, Boolean(d.linked));
+        const figures = lines.map((coords) => ({ type: 'line', ignoreEvent: true, attrs: { coordinates: coords }, styles: { style: 'dashed', color: d.color, size: 1, dashedValue: d.kind === 'done' ? [2, 4] : [6, 4] } }));
+        // A small chart of a many-chart layout keeps the lines and drops the bells: they would cover the candles
+        if (bell && !smallPane(bounding)) badge(figures, d, bell);
+        return figures;
+      },
+    });
+    K.registerOverlay({
+      name: MARK,
+      totalStep: 2,
+      needDefaultPointFigure: false,
+      needDefaultXAxisFigure: false,
+      needDefaultYAxisFigure: false,
+      createPointFigures: ({ overlay, coordinates, bounding }) => {
+        if (!coordinates.length) return [];
+        const d = overlay.extendData || {};
+        const y = coordinates[0].y;
+        const figures = [{ type: 'line', ignoreEvent: true, attrs: { coordinates: [{ x: 0, y }, { x: bounding.width, y }] }, styles: { style: 'dashed', color: d.color, size: 1, dashedValue: d.kind === 'done' ? [2, 4] : [6, 4] } }];
+        if (y >= 9 && y <= bounding.height - 9 && !smallPane(bounding)) badge(figures, d, { x: bounding.width - 13, y });
+        return figures;
+      },
+    });
+  }
+
+  // Called by the base module after it has (re)drawn the price lines of a chart: its group of overlays is empty of ours
+  function draw(cell) {
+    const until = base.heldAt(cell);
+    const list = listOf(cell.st.ref).filter((a) => a.tf === cell.st.tf && !((a.fired || a.ended) && until !== null && (a.fired || a.ended) >= until));
+    marks.delete(cell);
+    if (!list.length) return;
+    const accent = ctx.theme.color('--fc-accent', '#6c8cff');
+    const muted = ctx.theme.color('--fc-muted', '#8b949e');
+    const bg = ctx.theme.alpha(ctx.theme.bg(), 1);
+    const onChart = cell.chart.getIndicators?.() || [];
+    const made = new Map();
+    marks.set(cell, made);
+    const keep = (a, id) => typeof id === 'string' && made.set(a.id, [...(made.get(a.id) || []), id]);
+    for (const a of list) {
+      const kind = a.fired || a.ended ? 'done' : a.on ? 'on' : 'off';
+      const data = { id: a.id, kind, color: kind === 'on' ? accent : muted, bg };
+      if (a.rule.t === 'draw') {
+        // A drawing the core keeps out of sight for now (a bar replay hides what was drawn on later candles)
+        // must not show through its alert: the same question the core asks about the drawing itself
+        if (ctx.pipe('drawing:show', true, cell, { n: a.rule.fig.n, p: a.rule.fig.p }) === false) continue;
+        // An alert whose drawing is still on the chart shows only what the drawing does not: the bell and
+        // the continuation of a segment. Without its drawing the alert is drawn whole — it must not hang unseen
+        const linked = drawingsOf(a.ref).some((d) => d.n === a.rule.fig.n);
+        keep(a, cell.chart.createOverlay({ name: PATH, groupId: base.GROUP, lock: true, points: pointsOf(a.rule.fig), extendData: { ...data, fig: a.rule.fig.n, linked: linked && drawingsOf(a.ref).some((d) => sameFigure(a.rule.fig, d)) }, onRightClick: (e) => e.preventDefault?.() }));
+      } else if (a.rule.a.k === 'ind') {
+        // A level in the pane of the indicator: the number it is compared with, or the borders of the range
+        const ind = onChart.find((x) => x?.name === a.rule.a.n && R.indicatorParams(x.name, x.calcParams).join(',') === a.rule.a.p.join(','));
+        const levels = a.rule.op === 'enter' || a.rule.op === 'exit' ? [a.rule.lo, a.rule.hi] : a.rule.b.k === 'num' ? [a.rule.b.v] : [];
+        if (!ind?.paneId) continue;
+        for (const value of levels) cell.chart.createOverlay({ name: MARK, groupId: base.GROUP, paneId: ind.paneId, lock: true, points: [{ value }], extendData: data, onRightClick: (e) => e.preventDefault?.() });
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- an alert stays with its drawing
+  // A drawing was moved — its alerts move with it; it was removed — they are removed too
+  async function onDrawings(ref, diff) {
+    const mine = listOf(ref).filter((a) => live(a) && a.rule.t === 'draw');
+    if (!mine.length || !diff) return;
+    let removed = 0;
+    for (const { from, to } of drawingChanges(diff.prev, diff.next)) {
+      for (const a of mine.filter((x) => sameFigure(x.rule.fig, from))) {
+        // A copy of the drawing that still stands at the old place keeps the alert where it is
+        if ((diff.next || []).some((d) => sameFigure(a.rule.fig, d))) continue;
+        const fig = to ? figureOf(to) : null;
+        if (fig) await change(a, { rule: { ...a.rule, fig } });
+        else if (await drop(a, true)) removed++;
+      }
+    }
+    if (removed) toast(T('The alert was removed with its drawing'));
+  }
+
+  // The scale of the chart changed: a line on a logarithmic scale is another line. The alerts of the
+  // drawings of this chart's interval follow what is on screen
+  function onLook(cell) {
+    if (cell !== ctx.active() || base.heldAt(cell) !== null) return;
+    const log = isLog(cell);
+    for (const a of listOf(cell.st.ref)) {
+      if (!live(a) || a.rule.t !== 'draw' || a.tf !== cell.st.tf || Boolean(a.rule.log) === log || R.FIGURES[a.rule.fig.n]?.flat || R.FIGURES[a.rule.fig.n]?.box) continue;
+      if (!drawingsOf(a.ref).some((d) => sameFigure(a.rule.fig, d))) continue;
+      const { log: _was, ...rest } = a.rule;
+      change(a, { rule: log ? { ...rest, log: 1 } : rest });
+    }
+  }
+
+  return { listOf, rows, draw, describe, openIndicator, openDrawing, onDrawings, onLook, create, change, drop };
+}

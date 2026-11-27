@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fire Charts — a chart embedded in a page</title>
+  <link rel="stylesheet" href="../src/fire-charts.css">
+  <style>
+    body { margin: 0; background: #0b0e13; color: #e6edf3; font: 15px/1.5 system-ui, sans-serif; }
+    main { max-width: 760px; margin: 0 auto; padding: 24px 16px 80px; }
+    h1 { font-size: 24px; }
+    /* The container decides the size: the chart fills it and follows it */
+    #quote-chart { height: 320px; margin: 16px 0; }
+    #wide-chart { height: 260px; margin: 16px 0; border: 0; border-radius: 0; background: none; }
+    .read { min-height: 1.5em; color: #8b949e; font-variant-numeric: tabular-nums; }
+    p { color: #b6bec9; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Acme Corp. (ACME)</h1>
+    <p>An ordinary page of yours: text above, text below, and a chart in between. Scroll the page
+      with the wheel or with a finger right over the chart — it does not take the scroll away.
+      A horizontal drag scrolls the history, Ctrl + wheel or a pinch zooms.</p>
+
+    <!-- 1. The bar is a row above the chart: intervals, zoom, drawing tools, indicators, "More" -->
+    <div id="quote-chart"></div>
+
+    <p>The second chart keeps its whole container: its bar is a strip over the top left corner, the
+      interval is fixed, and the candle under the cursor is shown by the page itself in the line
+      below (the chart's own O/H/L/C line is switched off).</p>
+
+    <!-- 2. The bar lies over the chart; the page shows the candle under the cursor -->
+    <div id="wide-chart"></div>
+    <div class="read" id="read"></div>
+
+    <p>Menus and dialogs of an embedded chart open in a layer above the page, so a small
+      container does not cut them. Try “Indicators” or the drawing tools.</p>
+    <p style="height: 900px">Keep scrolling: the page is long on purpose.</p>
+  </main>
+
+  <script src="../vendor/klinecharts.min.js"></script>
+  <script type="module">
+    import { createFireChart } from '../src/fire-charts.js';
+
+    // Generated daily and hourly candles: works offline
+    const STEP = { '1h': 3600_000, '1d': 86400_000, '1w': 7 * 86400_000 };
+    const rand = (seed) => () => ((seed = (seed * 1664525 + 1013904223) % 4294967296) / 4294967296);
+    function bars(ref, tf, before, limit) {
+      const step = STEP[tf];
+      const end = Math.floor((before || Date.UTC(2026, 10, 20)) / step) * step - (before ? step : 0);
+      const out = [];
+      for (let i = limit - 1; i >= 0; i--) {
+        const timestamp = end - i * step;
+        const r = rand(Math.floor(timestamp / step) + ref.length * 7919);
+        const base = 100 + 30 * Math.sin(timestamp / (step * 55)) + 12 * Math.sin(timestamp / (step * 9));
+        const open = base + (r() - 0.5) * 3;
+        const close = base + (r() - 0.5) * 3;
+        out.push({ timestamp, open, high: Math.max(open, close) + r() * 2, low: Math.min(open, close) - r() * 2, close, volume: Math.round(5000 + r() * 20000) });
+      }
+      return out;
+    }
+    const datafeed = {
+      resolveSymbol: async (ref) => ({ ref, sym: ref, name: 'Acme Corp.', tfs: Object.keys(STEP), tf: '1d' }),
+      getBars: async ({ symbol, tf, before, limit }) => ({ bars: bars(symbol.ref, tf, before, limit), more: true }),
+    };
+
+    // 1. The defaults of the embedded mode: one chart of the given symbol, a row above it
+    await createFireChart(document.getElementById('quote-chart'), {
+      datafeed,
+      embed: { symbol: 'ACME', interval: '1d' },
+      // An embedded chart keeps a state of its own (drawings, indicators); name the key if you embed several
+      storageKey: 'fire-charts-embed-demo',
+      features: { watchlist: false, replay: false },
+    });
+
+    // 2. The chart keeps the whole container; the page takes over the interval and the candle read-out
+    const read = document.getElementById('read');
+    const wide = await createFireChart(document.getElementById('wide-chart'), {
+      datafeed,
+      embed: { symbol: 'ACME', interval: '1h', bar: 'over', intervals: false, fullscreen: false, legend: false, bars: 90, gap: 24 },
+      storageKey: 'fire-charts-embed-demo-2',
+      features: { watchlist: false, replay: false },
+      on: {
+        // The engine tells where the crosshair is; the candle under it is found by the coordinate
+        'cell:create': (cell) =>
+          cell.chart.subscribeAction('onCrosshairChange', (c) => {
+            const at = c?.paneId ? [].concat(cell.chart.convertFromPixel([{ x: c.x, y: 0 }], { paneId: 'candle_pane' }))[0] : null;
+            const bar = cell.chart.getDataList()[at?.dataIndex];
+            read.textContent = bar ? `${new Date(bar.timestamp).toISOString().slice(0, 16).replace('T', ' ')}  O ${bar.open.toFixed(2)}  H ${bar.high.toFixed(2)}  L ${bar.low.toFixed(2)}  C ${bar.close.toFixed(2)}  V ${bar.volume}` : '';
+          }),
+      },
+    });
+    // The control object of the mode: fit, zoom, toLatest, pageScroll, touchScroll
+    window.chart = wide;
+    console.log('a vertical swipe reaches the page:', wide.embed.touchScroll());
+  </script>
+</body>
+</html>

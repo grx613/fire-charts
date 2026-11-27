@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fire Charts — a plugin of your own</title>
+  <link rel="stylesheet" href="../src/fire-charts.css">
+  <style>
+    html, body { margin: 0; height: 100%; background: #0b0e13; }
+    #chart { height: 100vh; border-radius: 0; border: 0; }
+  </style>
+</head>
+<body>
+  <div id="chart"></div>
+  <script src="../vendor/klinecharts.min.js"></script>
+  <script type="module">
+    import { createFireChart } from '../src/fire-charts.js';
+
+    // A plugin is a plain object (docs/FEATURES.md). This one adds a "Statistics"
+    // panel for the active chart and a per-chart line at the average close.
+    // It shows the usual parts: phrases, styles, saved state, a toolbar button,
+    // a side panel, events, an overlay of its own and a method for the page.
+    const stats = {
+      name: 'stats',
+      strings: {
+        ru: { 'Statistics': 'Статистика', 'Bars loaded': 'Загружено свечей', 'Highest': 'Максимум', 'Lowest': 'Минимум', 'Average close': 'Среднее закрытие', 'Show the average line': 'Показать линию среднего' },
+        es: { 'Statistics': 'Estadísticas', 'Bars loaded': 'Velas cargadas', 'Highest': 'Máximo', 'Lowest': 'Mínimo', 'Average close': 'Cierre medio', 'Show the average line': 'Mostrar la línea de la media' },
+        fr: { 'Statistics': 'Statistiques', 'Bars loaded': 'Bougies chargées', 'Highest': 'Plus haut', 'Lowest': 'Plus bas', 'Average close': 'Clôture moyenne', 'Show the average line': 'Afficher la ligne de la moyenne' },
+      },
+      css: `
+        .fc-stats-row { display: flex; justify-content: space-between; gap: 12px; padding: 7px 10px; border-bottom: 1px solid var(--fc-line); }
+        .fc-stats-row span { color: var(--fc-muted); }
+        .fc-stats-row b { font-weight: 600; }
+        label.fc-stats-row { cursor: pointer; }`,
+      // What is kept between visits. Stored values pass through these functions.
+      state: {
+        norm: (raw) => ({ open: Boolean(raw?.open) }),            // state.x.stats — the panel is open
+        cell: (raw) => (raw?.avg ? { avg: true } : undefined),    // cell.x.stats — the line is on for this chart
+      },
+      setup(ctx) {
+        const { T, ui, store } = ctx;
+        const GROUP = 'stats'; // our overlays live in their own group, apart from the user's drawings
+        const average = (bars) => bars.reduce((sum, b) => sum + b.close, 0) / bars.length;
+
+        const panel = ui.sidePanel({ title: T('Statistics'), width: 240 });
+        const button = ui.topButton({ icon: ui.icon('<path d="M4 16V9M10 16V4M16 16v-5"/>'), title: T('Statistics'), onClick: () => panel.toggle() });
+        panel.onToggle = (open) => {
+          button.classList.toggle('on', open);
+          if (Boolean(store.get()?.open) !== open) store.set({ open });
+          render();
+        };
+
+        function drawAverage(cell) {
+          cell.chart.removeOverlay({ groupId: GROUP });
+          if (!store.cell(cell)?.avg || !cell.raw.length) return;
+          cell.chart.createOverlay({ name: 'horizontalStraightLine', groupId: GROUP, lock: true, points: [{ value: average(cell.raw) }], styles: { line: { color: ctx.theme.color('--fc-muted', '#8b949e'), style: 'dashed' } } });
+        }
+        function render() {
+          const cell = ctx.active();
+          if (!panel.shown || !cell) return;
+          const bars = cell.raw;
+          const rows = bars.length
+            ? [[T('Bars loaded'), bars.length], [T('Highest'), Math.max(...bars.map((b) => b.high)).toFixed(2)], [T('Lowest'), Math.min(...bars.map((b) => b.low)).toFixed(2)], [T('Average close'), average(bars).toFixed(2)]]
+            : [];
+          panel.box.innerHTML =
+            rows.map(([k, v]) => `<div class="fc-stats-row"><span>${ui.esc(k)}</span><b>${ui.esc(v)}</b></div>`).join('') +
+            `<label class="fc-stats-row"><span>${ui.esc(T('Show the average line'))}</span><input type="checkbox"${store.cell(cell)?.avg ? ' checked' : ''}></label>`;
+          panel.box.querySelector('input').addEventListener('change', (e) => {
+            store.setCell(cell, e.target.checked ? { avg: true } : undefined);
+            drawAverage(cell);
+          });
+        }
+
+        // New bars (first chunk, history, live update) — redraw the line and the numbers
+        ctx.on('cell:data', (cell) => {
+          drawAverage(cell);
+          if (cell === ctx.active()) render();
+        });
+        ctx.on('cell:active', render);
+        ctx.on('tab:change', render);
+        // The state came from the backend (options.sync): follow it
+        ctx.on('state:load', () => panel.show(Boolean(store.get()?.open)));
+        // For the page: chart.stats.toggle(), chart.stats.of()
+        ctx.expose({ stats: { toggle: () => panel.toggle(), of: (cell = ctx.active()) => (cell?.raw.length ? { bars: cell.raw.length, average: average(cell.raw) } : null) } });
+        if (store.get()?.open) panel.show(true);
+      },
+    };
+
+    // Generated prices, so the example works offline (examples/demo.html explains the datafeed)
+    const TF_MS = { '1h': 3600e3, '4h': 14400e3, '1d': 86400e3, '1w': 604800e3 };
+    const price = (base, i) => base * Math.exp(0.2 * Math.sin(i / 60) + 0.06 * Math.sin(i / 11) + 0.01 * Math.sin(i * 12.9898));
+    const datafeed = {
+      resolveSymbol: async (ref) => ({ ref, sym: ref, name: `${ref} demo`, tfs: Object.keys(TF_MS), tf: '1d', base: 50 + (ref.length * 37) % 400 }),
+      getBars: async ({ symbol, tf, before, limit }) => {
+        const step = TF_MS[tf];
+        const end = Math.floor((before ?? Date.now() + step) / step) - 1;
+        const first = Math.floor(Date.UTC(2018, 0, 1) / step);
+        const bars = [];
+        for (let i = Math.max(first, end - limit + 1); i <= end; i++) {
+          const [open, close] = [price(symbol.base, i - 1), price(symbol.base, i)];
+          bars.push({ timestamp: i * step, open, close, high: Math.max(open, close) * 1.004, low: Math.min(open, close) * 0.996, volume: 1000 + ((i * 7919) % 9000) });
+        }
+        return { bars, more: end - limit + 1 > first };
+      },
+    };
+
+    window.chart = await createFireChart(document.getElementById('chart'), {
+      datafeed,
+      defaults: ['ACME', 'GLOBEX'],
+      locale: (navigator.language || 'en').slice(0, 2),
+      storageKey: 'fire-charts-plugin-demo',
+      plugins: [stats],
+      // features: { csv: false },   // switch a built-in module off
+    });
+  </script>
+</body>
+</html>

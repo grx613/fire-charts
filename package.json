@@ -1,18 +1,23 @@
 {
   "name": "fire-charts",
-  "version": "0.1.0",
-  "description": "Free trading chart terminal for the browser: tabs, multi-chart layouts, drawing tools, 45 indicators. Bring your own data. MIT-0, no attribution required.",
+  "version": "0.2.0",
+  "description": "Free trading chart terminal for the browser: tabs, multi-chart layouts, drawing tools, 100 indicators. Bring your own data. MIT-0, no attribution required.",
   "type": "module",
   "main": "src/fire-charts.js",
   "exports": {
     ".": "./src/fire-charts.js",
     "./calc": "./src/calc.js",
+    "./indicators": "./src/indicators.js",
+    "./script": "./src/script.js",
+    "./backtest": "./src/backtest.js",
+    "./alert-rules": "./src/alert-rules.js",
     "./i18n": "./src/i18n.js",
+    "./plugins": "./src/plugins.js",
     "./style.css": "./src/fire-charts.css"
   },
   "files": ["src", "vendor", "docs", "LICENSE", "THIRD-PARTY-NOTICES.md"],
   "scripts": {
-    "test": "node --test test/calc.test.mjs",
+    "test": "node --test test/*.test.mjs",
     "demo": "python3 -m http.server 8080"
   },
   "keywords": ["chart", "trading", "candlestick", "technical-analysis", "indicators", "drawing-tools", "finance", "stocks", "crypto", "klinecharts"],

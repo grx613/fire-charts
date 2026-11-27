@@ -58,12 +58,56 @@
           .map(([ref, s]) => ({ ref, name: s.name, tag: 'DEMO' })),
     };
 
+    // Event marks (docs/API.md, "Event marks"): the provider gets a calendar window (UTC midnights,
+    // `to` is null for "up to the future") and returns what happened in it. Invented here: a report
+    // and a dividend every quarter, a story now and then, and the dates that are still ahead.
+    const DAY = 86400e3;
+    const iso = (ms) => new Date(ms).toISOString().slice(0, 10);
+    const marks = async (ref, from, to) => {
+      const out = [];
+      const now = Date.now();
+      for (let t = from; t <= (to ?? now + 120 * DAY); t += DAY) {
+        const d = new Date(t);
+        const n = Math.floor(t / DAY) + ref.length;
+        const status = t > now ? 'planned' : undefined;
+        if (d.getUTCDate() === 20 && d.getUTCMonth() % 3 === 1) {
+          const surprise = Math.round((noise(n) - 0.4) * 200) / 10;
+          out.push({ t: iso(t), kind: 'earnings', title: `Quarterly results`, text: status ? 'After the close' : `Earnings per share ${surprise >= 0 ? 'above' : 'below'} the estimate by ${Math.abs(surprise)}%`, value: status ? undefined : surprise, status });
+        }
+        if (d.getUTCDate() === 5 && d.getUTCMonth() % 3 === 2) out.push({ t: iso(t), kind: 'dividend', title: 'Dividend $0.25', text: 'Ex-dividend date', value: 0.25, status });
+        if (!status && noise(n * 1.7) > 0.93) out.push({ t: t / 1000 + 15 * 3600, day: iso(t), kind: 'news', title: `${SYMBOLS[ref].name}: the story of the day`, value: 1 + Math.floor(noise(n) * 5) });
+      }
+      return out;
+    };
+
+    // Optional: price levels for the "Levels" button — whatever you know about
+    // the symbol (docs/API.md, "Price levels"). Here they are made up from the
+    // base price of the invented symbol
+    const levels = async (symbol) => {
+      const base = SYMBOLS[symbol.ref].base;
+      return {
+        levels: [
+          { price: base * 1.15, label: 'Resistance', kind: 'sr', color: 'down', weight: 80 },
+          { price: base * 0.88, label: 'Support', kind: 'sr', color: 'up', weight: 80 },
+          { price: base * 1.05, label: 'Target', kind: 'targets', color: '#f5a524', weight: 40 },
+        ],
+        kinds: { sr: 'Support and resistance', targets: 'Targets' },
+      };
+    };
+
     window.chart = await createFireChart(document.getElementById('chart'), {
       datafeed,
+      providers: { marks, levels },
       defaults: ['ACME', 'GLOBEX', 'HOOLI'],
       locale: (navigator.language || 'en').slice(0, 2),
       storageKey: 'fire-charts-demo',
       urlParam: 'symbol',
+      features: {
+        // The watchlist panel: with no `quotes` provider its prices come from the daily bars above
+        watchlist: { defaults: [{ h: 'Demo' }, ...Object.keys(SYMBOLS)], open: true },
+        // Event marks: fewer stories as the candles get narrower (`value` of a story is its importance, 1–5)
+        marks: { kinds: { news: { thin: [{ bar: 8, value: 3 }, { bar: 4, value: 5 }] } } },
+      },
     });
   </script>
 </body>

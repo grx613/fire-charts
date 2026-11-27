@@ -2,7 +2,7 @@
 // calculations, state normalization, CSV. Run: npm test
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { toBars, beforeOf, periodOf, heikinAshi, series, EXTRA_INDICATORS, normState, okRef, toCsv, rangeStart } from '../src/calc.js';
+import { toBars, beforeOf, periodOf, heikinAshi, series, EXTRA_INDICATORS, avpCalc, normState, okRef, toCsv, rangeStart } from '../src/calc.js';
 import { LOCALES } from '../src/i18n.js';
 
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
@@ -46,8 +46,30 @@ test('every extra indicator returns finite values on the last bar', () => {
   for (const x of EXTRA_INDICATORS) {
     const out = x.calc(bars, x.params);
     assert.equal(out.length, bars.length, x.name);
-    for (const [key] of x.lines) assert.ok(Number.isFinite(out[out.length - 1][key]), `${x.name}.${key}`);
+    // Chikou is the close shifted back: the last candles have none by definition
+    for (const [key] of x.lines) if (key !== 'chikou') assert.ok(Number.isFinite(out[out.length - 1][key]), `${x.name}.${key}`);
   }
+});
+
+test('Ichimoku by hand: spans one bar ahead, Chikou one bar back, the rest in `future`', () => {
+  // (1, 2, 3): the shift is 2 candles counting the current one, that is one bar
+  const bars = [bar(0, 10, 12, 9, 11), bar(1, 11, 13, 10, 12), bar(2, 12, 15, 11, 14), bar(3, 14, 14, 10, 10)];
+  const out = ind('ICHIMOKU').calc(bars, [1, 2, 3]);
+  assert.deepEqual(out.map((r) => r.tenkan), [10.5, 11.5, 13, 12]);
+  assert.deepEqual(out.map((r) => r.kijun), [undefined, 11, 12.5, 12.5]);
+  assert.deepEqual(out.map((r) => r.spanA), [undefined, undefined, 11.25, 12.75]);
+  assert.deepEqual(out.map((r) => r.spanB), [undefined, undefined, undefined, 12]);
+  assert.deepEqual(out.map((r) => r.chikou), [12, 14, 10, undefined]);
+  assert.deepEqual(out.future, [{ spanA: 12.25, spanB: 12.5 }]);
+});
+
+test('window extremes: one pass, no value while the window holds a gap', () => {
+  assert.deepEqual(series.highest([1, 3, 2, 5, 4], 3), [null, null, 3, 5, 5]);
+  assert.deepEqual(series.lowest([1, 3, null, 5, 4, 6], 2), [null, 1, null, null, 4, 4]);
+});
+
+test('average traded price without turnover in the data', () => {
+  assert.deepEqual(avpCalc([bar(0, 10, 12, 9, 12, 100), bar(1, 11, 21, 18, 21, 300)]), [{ avp: 11 }, { avp: 7100 / 400 }]);
 });
 
 test('state: defaults for a first visit, junk dropped', () => {
@@ -72,5 +94,5 @@ test('locales: every language has the same sets of labels', () => {
     for (const k of ['ind', 'tf', 'tfShort', 'range', 'loc']) assert.deepEqual(Object.keys(LOCALES[lang][k]).sort(), Object.keys(LOCALES.en[k]).sort(), `${lang}.${k}`);
     assert.ok(Object.keys(LOCALES[lang].strings).length > 50);
   }
-  assert.equal(Object.keys(LOCALES.en.ind).length, 45);
+  assert.equal(Object.keys(LOCALES.en.ind).length, 100);
 });

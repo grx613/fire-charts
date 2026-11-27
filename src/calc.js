@@ -8,6 +8,7 @@
 // 'YYYY-MM-DD' (daily and longer) or unix seconds (intraday) and returns the
 // bar objects the library works with: { timestamp (ms), open, high, low, close, volume? }
 // (test/unit/trading-calc.test.mjs).
+import { STANDARD, canonTf, okTf, tfDaily, tfPeriod } from './intervals.js';
 
 export const tsOf = (t) => (typeof t === 'number' ? t * 1000 : Date.parse(`${String(t).slice(0, 10)}T00:00:00Z`));
 export function toBars(candles) {
@@ -28,22 +29,66 @@ export function toBars(candles) {
 // What to pass as `before` to get candles older than this one, in the same time format
 export const beforeOf = (timestamp, daily) => (daily ? new Date(timestamp).toISOString().slice(0, 10) : String(Math.round(timestamp / 1000)));
 
-const PERIODS = {
-  '1min': ['minute', 1], '5min': ['minute', 5], '10min': ['minute', 10], '15min': ['minute', 15], '30min': ['minute', 30],
-  '1h': ['hour', 1], '4h': ['hour', 4], '1d': ['day', 1], '1w': ['week', 1], '1mo': ['month', 1],
-};
-export const periodOf = (tf) => {
-  const p = PERIODS[tf] || PERIODS['1d'];
-  return { type: p[0], span: p[1] };
-};
-export const isDaily = (tf) => tf === '1d' || tf === '1w' || tf === '1mo';
-export const INTERVALS = Object.keys(PERIODS);
+// Intervals: the ten ready-made ones (INTERVALS) and custom ones like "45min",
+// "3h", "2d", "30s" — their ids, lengths and the way they are built from the
+// bars of a shorter interval live in intervals.js
+export const periodOf = (tf) => tfPeriod(tf);
+export const isDaily = (tf) => tfDaily(tf);
+export const INTERVALS = STANDARD;
+/** True for any interval id the terminal understands, a custom one included. */
+export const okInterval = (tf) => okTf(tf);
 
 // Price decimals by the last price
 export function precisionOf(price) {
   const a = Math.abs(Number(price));
   if (!Number.isFinite(a) || a === 0) return 2;
   return a >= 10 ? 2 : a >= 1 ? 3 : a >= 0.01 ? 4 : a >= 0.0001 ? 6 : 8;
+}
+
+/**
+ * Volume with its moving averages — what the engine's own VOL indicator
+ * counts, except for a candle that has no volume: the engine takes it for a
+ * zero, shows "VOLUME: 0" and pulls the averages down. A datafeed often has no
+ * volume for the candle that is still open (the day is built from a live
+ * quote), so such a candle gets no volume and no averages — the legend shows a
+ * dash and nothing is drawn. Its place in later windows counts as zero.
+ *   bars — candles; periods — the lengths of the averages; keys — their figure keys.
+ */
+export function volumeCalc(bars, periods = [5, 10, 20], keys = periods.map((_, i) => `ma${i + 1}`)) {
+  const sums = [];
+  const has = (b) => Number.isFinite(b?.volume);
+  return (bars || []).map((b, i) => {
+    const known = has(b);
+    const volume = known ? b.volume : 0;
+    const out = { open: b.open, close: b.close };
+    if (known) out.volume = volume;
+    periods.forEach((n, k) => {
+      sums[k] = (sums[k] ?? 0) + volume;
+      if (i >= n - 1) {
+        if (known) out[keys[k]] = sums[k] / n;
+        const gone = bars[i - (n - 1)];
+        sums[k] -= has(gone) ? gone.volume : 0;
+      }
+    });
+    return out;
+  });
+}
+
+/**
+ * Average traded price since the first candle: turnover divided by volume —
+ * what the engine's own AVP counts. A datafeed without turnover would leave
+ * the line at zero, so for such candles the typical price times volume stands
+ * in for the money traded. No value until some volume has been traded.
+ */
+export function avpCalc(bars) {
+  let money = 0;
+  let volume = 0;
+  return (bars || []).map((b) => {
+    const v = Number.isFinite(b?.volume) ? b.volume : 0;
+    money += Number.isFinite(b?.turnover) ? b.turnover : ((b.high + b.low + b.close) / 3) * v;
+    volume += v;
+    return volume ? { avp: money / volume } : {};
+  });
 }
 
 // Heikin Ashi: close is the average of the four prices, open is the middle of the previous HA body
@@ -146,8 +191,31 @@ const wma = (vals, n) => {
   }
   return out;
 };
-const highest = (vals, n) => vals.map((_, i) => (i < n - 1 ? null : Math.max(...vals.slice(i - n + 1, i + 1))));
-const lowest = (vals, n) => vals.map((_, i) => (i < n - 1 ? null : Math.min(...vals.slice(i - n + 1, i + 1))));
+// Highest / lowest of the last n values in one pass (a queue of candidates):
+// no value until the window is full, none while it holds a missing value
+const extreme = (vals, n, top) => {
+  const out = new Array(vals.length).fill(null);
+  if (!(n >= 1)) return out;
+  const q = [];
+  let head = 0;
+  let gap = -1;
+  for (let i = 0; i < vals.length; i++) {
+    const v = vals[i];
+    if (v === null || v === undefined) {
+      gap = i;
+      q.length = 0;
+      head = 0;
+      continue;
+    }
+    while (q.length > head && (top ? vals[q[q.length - 1]] <= v : vals[q[q.length - 1]] >= v)) q.pop();
+    q.push(i);
+    if (q[head] <= i - n) head++;
+    if (i - gap >= n) out[i] = vals[q[head]];
+  }
+  return out;
+};
+const highest = (vals, n) => extreme(vals, n, true);
+const lowest = (vals, n) => extreme(vals, n, false);
 const stdev = (vals, n) => {
   const m = sma(vals, n);
   return vals.map((_, i) => {
@@ -174,13 +242,37 @@ const rsiOf = (vals, n) => {
 };
 export const series = { sma, ema, rma, wma, highest, lowest, stdev, trueRange, rsi: rsiOf };
 
-// BIAS, BRAR, CCI, DMI, CR, PSY, DMA, TRIX, OBV, VR, WR, MTM, EMV, ROC, PVT,
+// ---------------------------------------------------------------- the set of indicators
+// Where the hundred built-in indicators come from:
+//   ENGINE_INDICATORS — the chart engine's own (name → drawn over price);
+//   EXTRA_INDICATORS (below) — ours, in this file, there from the first frame;
+//   the pack (indicators.js) — the rest of ours, loaded on demand: when the
+//     Indicators dialog opens or a chart asks for one of them.
+// INDICATOR_GROUPS lists all of them by section of the Indicators dialog, in
+// the order they are shown; a name that is in neither of the first two lists
+// belongs to the pack. Titles — `ind` of i18n.js, descriptions and parameter
+// labels — indicators.<lang>.i18n.js.
+export const ENGINE_INDICATORS = {
+  MA: true, EMA: true, SMA: true, BBI: true, BOLL: true, SAR: true, AVP: true,
+  VOL: false, MACD: false, RSI: false, KDJ: false, CCI: false, DMI: false, WR: false, OBV: false, MTM: false, ROC: false, TRIX: false, AO: false, BIAS: false, BRAR: false, CR: false, PSY: false, DMA: false, VR: false, EMV: false, PVT: false,
+};
+export const INDICATOR_GROUPS = {
+  trend: ['MA', 'EMA', 'SMA', 'WMA', 'HMA', 'VWMA', 'DEMA', 'TEMA', 'SMMA', 'KAMA', 'ALMA', 'ZLEMA', 'T3', 'MCGINLEY', 'LINREG', 'LRC', 'RIBBON', 'MACROSS', 'BBI', 'VWAP', 'VWAPB', 'AVWAP', 'AVP', 'ICHIMOKU', 'SUPERTREND', 'SAR', 'CHANDELIER', 'ALLIGATOR', 'DMI', 'AROON', 'VORTEX', 'CHOP', 'DMA'],
+  oscillators: ['RSI', 'MACD', 'STOCH', 'STOCHRSI', 'KDJ', 'CCI', 'WR', 'MTM', 'ROC', 'TRIX', 'AO', 'AC', 'PPO', 'TSI', 'UO', 'CMO', 'CRSI', 'STC', 'FISHER', 'RVGI', 'KST', 'COPPOCK', 'DPO', 'ELDERRAY', 'BOP', 'SQUEEZE', 'BIAS', 'BRAR', 'CR', 'PSY'],
+  volume: ['VOL', 'OBV', 'MFI', 'CMF', 'ADL', 'CHO', 'FORCE', 'KVO', 'VOSC', 'RVOL', 'NVI', 'PVI', 'VR', 'EMV', 'PVT'],
+  volatility: ['BOLL', 'KC', 'DC', 'ENV', 'ATR', 'ATRBANDS', 'NATR', 'PCTB', 'BBW', 'STDDEV', 'HV', 'RVI', 'CHV', 'MASS', 'UI'],
+  levels: ['PIVOT', 'PREVHLC', 'WEEK52', 'AUTOFIB', 'ZIGZAG', 'FRACTALS', 'SESSIONS'],
+};
+
 // ---------------------------------------------------------------- extra indicators
 // Each entry: name (engine id), main (drawn over price), params (defaults),
 // lines ([key, legend title]), calc(bars, params) → array of { key: value }
 // per bar (a missing key means “no value yet”). Formulas are the common
 // textbook ones and are checked against hand calculations in the tests.
-const rows = (len, cols) => Array.from({ length: len }, (_, i) => {
+// `look` — how the indicator is painted when plain lines are not enough (a
+// cloud, colors by direction, a part beyond the last candle); the painter
+// lives in the pack, so an entry with `look` waits for the pack like its own.
+export const rows = (len, cols) => Array.from({ length: len }, (_, i) => {
   const o = {};
   for (const [k, arr] of Object.entries(cols)) if (arr[i] !== null && arr[i] !== undefined && Number.isFinite(arr[i])) o[k] = arr[i];
   return o;
@@ -272,10 +364,16 @@ export const EXTRA_INDICATORS = [
     },
   },
   {
-    name: 'ICHIMOKU', main: true, params: [9, 26, 52], lines: [['tenkan', 'Tenkan'], ['kijun', 'Kijun'], ['spanA', 'Span A'], ['spanB', 'Span B']],
+    // Tenkan and Kijun — middles of the high–low range of the last a and b
+    // candles. The leading spans are drawn b candles ahead counting the current
+    // one (b - 1 forward), Chikou — the close the same distance back. What falls
+    // beyond the last candle is in `future` of the result: one entry per candle to come.
+    name: 'ICHIMOKU', main: true, params: [9, 26, 52], lines: [['tenkan', 'Tenkan'], ['kijun', 'Kijun'], ['spanA', 'Span A'], ['spanB', 'Span B'], ['chikou', 'Chikou']],
+    look: { lines: { spanA: { color: 'up' }, spanB: { color: 'down' }, chikou: { color: 'muted' } }, fills: [['spanA', 'spanB', 'updown']], future: true, tiny: ['kijun', 'spanA', 'spanB'] },
     calc: (bars, [a, b, c]) => {
       const hi = bars.map((x) => x.high);
       const lo = bars.map((x) => x.low);
+      const len = bars.length;
       const mid = (n) => {
         const h = highest(hi, n);
         const l = lowest(lo, n);
@@ -283,14 +381,24 @@ export const EXTRA_INDICATORS = [
       };
       const tenkan = mid(a);
       const kijun = mid(b);
-      return rows(bars.length, { tenkan, kijun, spanA: tenkan.map((x, i) => (x === null || kijun[i] === null ? null : (x + kijun[i]) / 2)), spanB: mid(c) });
+      const lead = tenkan.map((x, i) => (x === null || kijun[i] === null ? null : (x + kijun[i]) / 2));
+      const far = mid(c);
+      const d = Math.max(0, Math.min(500, Math.round(b) - 1));
+      const back = (arr) => arr.map((_, i) => (i >= d ? arr[i - d] : null));
+      const out = rows(len, { tenkan, kijun, spanA: back(lead), spanB: back(far), chikou: bars.map((_, i) => (i + d < len ? bars[i + d].close : null)) });
+      out.future = [];
+      for (let k = 1; k <= d; k++) out.future.push(rows(1, { spanA: [len - d - 1 + k >= 0 ? lead[len - d - 1 + k] : null], spanB: [len - d - 1 + k >= 0 ? far[len - d - 1 + k] : null] })[0]);
+      return out;
     },
   },
   {
+    // `dir` (1 — the line is under the price, -1 — above it) is not a line: it colors `st`
     name: 'SUPERTREND', main: true, params: [10, 3], lines: [['st', 'ST']],
+    look: { lines: { st: { by: 'dir', gap: 'dir', width: 2 } } },
     calc: (bars, [n, k]) => {
       const atr = rma(trueRange(bars), n);
       const st = new Array(bars.length).fill(null);
+      const way = new Array(bars.length).fill(null);
       let up = null;
       let dn = null;
       let dir = 1;
@@ -305,8 +413,9 @@ export const EXTRA_INDICATORS = [
         if (bars[i].close > up) dir = 1;
         else if (bars[i].close < dn) dir = -1;
         st[i] = dir > 0 ? dn : up;
+        way[i] = dir;
       }
-      return rows(bars.length, { st });
+      return rows(bars.length, { st, dir: way });
     },
   },
   {
@@ -391,36 +500,111 @@ export const EXTRA_INDICATORS = [
 // read from storage or from the network goes through normState(): unknown
 // and malformed parts are dropped, sizes are capped by LIMITS.
 export const STATE_KEY = 'fire-charts-state';
-export const LIMITS = { tabs: 40, cells: 4, inds: 40, drawRefs: 300, drawPer: 400, text: 200, name: 40 };
+// cells — charts in one tab (the biggest layout), charts — in all tabs together;
+// indParams: numbers kept per indicator (a formula script has up to 16 inputs);
+// extState / extCell: JSON size of one feature's slice of the state; a feature
+// that stores texts may ask for more than extState, up to extStateMax (`state.max`)
+// indFav / indRecent: favourite and recently added indicators of the Indicators dialog
+// favTfs: favourite custom intervals of the interval row
+export const LIMITS = { tabs: 40, cells: 16, charts: 160, inds: 40, indParams: 16, drawRefs: 300, drawPer: 400, text: 200, name: 40, extState: 32768, extStateMax: 131072, extCell: 2048, favTfs: 12, indFav: 60, indRecent: 8 };
 export const LAYOUTS = { 1: 1, '2h': 2, '2v': 2, 4: 4 };
-export const CHART_TYPES = ['candle', 'hollow', 'bars', 'line', 'area', 'heikin'];
+// The first six are drawn by the engine as they are; the next five are other
+// drawings of the same candles; the last five have an axis of their own
+// (series.js) — kinds.js draws and builds both groups
+export const CHART_TYPES = ['candle', 'hollow', 'bars', 'line', 'area', 'heikin', 'hl', 'columns', 'markers', 'step', 'baseline', 'renko', 'linebreak', 'kagi', 'pnf', 'range'];
+export const BASIC_TYPES = CHART_TYPES.slice(0, 6);
+export const TIMELESS_TYPES = ['renko', 'linebreak', 'kagi', 'pnf', 'range'];
+// Settings of the kinds that have them — [field, min, max, default]. mode: 0 —
+// the block is the average true range over `len` candles, 1 — the number `size`
+const BLOCK = [['mode', 0, 1, 0], ['size', 0, 1e9, 0], ['len', 2, 100, 14]];
+export const KIND_PARAMS = { renko: BLOCK, kagi: BLOCK, range: BLOCK, pnf: [...BLOCK, ['rev', 1, 10, 3]], linebreak: [['lines', 1, 10, 3]], baseline: [['pct', 0, 100, 50]] };
+/** Settings of a chart kind: the saved ones (cell.tp[kind]) over the defaults; null for a kind without settings. */
+export function kindParams(cellState, kind) {
+  const spec = KIND_PARAMS[kind];
+  if (!spec) return null;
+  const saved = cellState?.tp?.[kind] || {};
+  const out = {};
+  for (const [k, min, max, def] of spec) {
+    const v = saved[k];
+    out[k] = typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max ? (k === 'size' || k === 'pct' ? v : Math.round(v)) : def;
+  }
+  return out;
+}
+// cell.tp — { kind: { field: number } }, only for kinds with settings and only what differs from the defaults
+function normKinds(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {};
+  for (const [kind, spec] of Object.entries(KIND_PARAMS)) {
+    if (!raw[kind] || typeof raw[kind] !== 'object') continue;
+    const clean = kindParams({ tp: raw }, kind);
+    const own = {};
+    for (const [k, , , def] of spec) if (clean[k] !== def) own[k] = clean[k];
+    if (Object.keys(own).length) out[kind] = own;
+  }
+  return Object.keys(out).length ? out : null;
+}
 export const SCALES = ['normal', 'log', 'percent'];
 // A symbol reference is an opaque id of the datafeed: 'BTCUSDT', 'NASDAQ:AAPL', 'RU:SBER'
 const REF_OK = /^[A-Za-z0-9^][A-Za-z0-9.:\-_^=/]{0,59}$/;
 export const okRef = (ref) => typeof ref === 'string' && REF_OK.test(ref);
-const TF_OK = Object.keys(PERIODS);
 const IND_OK = /^[A-Z][A-Z0-9_]{0,15}$/;
+export const okIndicator = (name) => typeof name === 'string' && IND_OK.test(name);
 const DRAW_OK = /^[a-zA-Z][a-zA-Z0-9]{1,30}$/;
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 let seq = 0;
 export const newId = () => `${Date.now().toString(36)}${(seq++).toString(36)}${Math.floor(Math.random() * 1296).toString(36)}`;
 
-export function normCell(raw, fallbackRef) {
+// Feature modules (features/*.js, docs/FEATURES.md) keep their own data in
+// the same object: state.x[name] for the whole terminal and cell.x[name] for
+// one chart. `ext` carries their normalizers — { state: { name: fn },
+// cell: { name: fn }, layouts: { key: charts } } (plugins.js builds it from
+// the feature list). A normalizer gets the stored value (undefined when there
+// is none) and returns a clean one, or undefined for "nothing to keep". The
+// result is copied as plain JSON and dropped if it is bigger than the cap or
+// the normalizer throws, so one module cannot break or bloat the state.
+// `caps` ({ name: size }) holds the bigger caps some features asked for.
+const EXT_HELP = { okRef: (ref) => okRef(ref), num: (v) => num(v), newId: () => newId(), get LIMITS() { return LIMITS; }, get INTERVALS() { return INTERVALS; } };
+function normSlices(raw, norms, cap, caps = null) {
+  const out = {};
+  const src = raw && typeof raw === 'object' ? raw : {};
+  for (const [name, norm] of Object.entries(norms || {})) {
+    try {
+      const v = norm(Object.hasOwn(src, name) ? src[name] : undefined, EXT_HELP);
+      if (v === undefined || v === null) continue;
+      const json = JSON.stringify(v);
+      const own = Number(caps && Object.hasOwn(caps, name) ? caps[name] : 0);
+      if (json === undefined || json.length > (own > cap ? Math.min(own, LIMITS.extStateMax) : cap)) continue;
+      out[name] = JSON.parse(json);
+    } catch {
+      // a faulty normalizer loses its own slice only
+    }
+  }
+  return out;
+}
+
+export function normCell(raw, fallbackRef, ext = null) {
   const ref = REF_OK.test(String(raw?.ref || '')) ? raw.ref : fallbackRef;
   if (!ref) return null;
   const inds = [];
   for (const x of Array.isArray(raw?.inds) ? raw.inds : []) {
     if (!x || !IND_OK.test(String(x.n || '')) || inds.length >= LIMITS.inds) continue;
-    const p = Array.isArray(x.p) ? x.p.map(num).filter((v) => v !== null).slice(0, 8) : [];
+    const p = Array.isArray(x.p) ? x.p.map(num).filter((v) => v !== null).slice(0, LIMITS.indParams) : [];
     inds.push({ n: x.n, p, main: Boolean(x.main) });
   }
-  return {
+  const cell = {
     ref,
-    tf: TF_OK.includes(raw?.tf) ? raw.tf : '1d',
+    tf: canonTf(raw?.tf) || '1d',
     type: CHART_TYPES.includes(raw?.type) ? raw.type : 'candle',
     scale: SCALES.includes(raw?.scale) ? raw.scale : 'normal',
     inds,
   };
+  const tp = normKinds(raw?.tp);
+  if (tp) cell.tp = tp;
+  if (ext?.cell) {
+    const x = normSlices(raw?.x, ext.cell, LIMITS.extCell);
+    if (Object.keys(x).length) cell.x = x;
+  }
+  return cell;
 }
 export function normDrawing(raw) {
   if (!raw || !DRAW_OK.test(String(raw.n || ''))) return null;
@@ -438,15 +622,24 @@ export function normDrawing(raw) {
   if (raw.lock) d.lock = 1;
   return d;
 }
-export function normState(raw, defaults = ['US:AAPL']) {
+export function normState(raw, defaults = ['US:AAPL'], ext = null) {
   const st = { v: 1, at: num(raw?.at) || 0, tabs: [], cur: '', draw: {}, opts: { magnet: 0, keep: false, hide: false, lock: false } };
+  const layouts = ext?.layouts ? { ...ext.layouts, ...LAYOUTS } : LAYOUTS;
   const ids = new Set();
+  let charts = 0;
   for (const t of Array.isArray(raw?.tabs) ? raw.tabs : []) {
     if (st.tabs.length >= LIMITS.tabs) break;
-    const layout = Object.hasOwn(LAYOUTS, String(t?.layout)) ? String(t.layout) : '1';
-    const cells = (Array.isArray(t?.cells) ? t.cells : []).map((c) => normCell(c)).filter(Boolean).slice(0, LAYOUTS[layout]);
+    let layout = Object.hasOwn(layouts, String(t?.layout)) ? String(t.layout) : '1';
+    let cells = (Array.isArray(t?.cells) ? t.cells : []).map((c) => normCell(c, undefined, ext)).filter(Boolean).slice(0, layouts[layout]);
     if (!cells.length) continue;
-    while (cells.length < LAYOUTS[layout]) cells.push({ ...cells[cells.length - 1], inds: cells[cells.length - 1].inds.map((x) => ({ ...x, p: x.p.slice() })) });
+    // A tab that would take all tabs over LIMITS.charts opens as one chart — the one that was active
+    if (layouts[layout] > 1 && charts + layouts[layout] > LIMITS.charts) {
+      cells = [cells[Math.min(cells.length - 1, Math.max(0, Math.floor(num(t.on) || 0)))]];
+      layout = '1';
+    }
+    charts += layouts[layout];
+    // cells are plain JSON: a missing chart of the layout is a deep copy of the last one
+    while (cells.length < layouts[layout]) cells.push(JSON.parse(JSON.stringify(cells[cells.length - 1])));
     let id = typeof t.id === 'string' && /^[a-z0-9]{1,24}$/.test(t.id) && !ids.has(t.id) ? t.id : newId();
     while (ids.has(id)) id = newId();
     ids.add(id);
@@ -455,7 +648,7 @@ export function normState(raw, defaults = ['US:AAPL']) {
     st.tabs.push(tab);
   }
   if (!st.tabs.length) {
-    for (const ref of defaults.filter((r) => REF_OK.test(r)).slice(0, 3)) st.tabs.push({ id: newId(), layout: '1', cells: [normCell({ ref, inds: [{ n: 'VOL', p: [], main: false }] })], on: 0 });
+    for (const ref of defaults.filter((r) => REF_OK.test(r)).slice(0, 3)) st.tabs.push({ id: newId(), layout: '1', cells: [normCell({ ref, inds: [{ n: 'VOL', p: [], main: false }] }, undefined, ext)], on: 0 });
   }
   st.cur = st.tabs.some((t) => t.id === raw?.cur) ? raw.cur : st.tabs[0]?.id || '';
   let refs = 0;
@@ -469,13 +662,30 @@ export function normState(raw, defaults = ['US:AAPL']) {
   }
   const o = raw?.opts || {};
   st.opts = { magnet: [0, 1, 2].includes(o.magnet) ? o.magnet : 0, keep: Boolean(o.keep), hide: Boolean(o.hide), lock: Boolean(o.lock) };
+  // The Indicators dialog: favourites and the indicators added last. The key is
+  // there only when there is something to keep — a state without it is unchanged
+  const names = (list, max) => [...new Set((Array.isArray(list) ? list : []).filter((n) => typeof n === 'string' && IND_OK.test(n)))].slice(0, max);
+  const fav = names(raw?.ind?.fav, LIMITS.indFav);
+  const recent = names(raw?.ind?.recent, LIMITS.indRecent);
+  if (fav.length || recent.length) st.ind = { fav, recent };
+  // Favourite custom intervals: buttons in the interval row next to the ready-made ones
+  const favs = [...new Set((Array.isArray(o.tfs) ? o.tfs : []).map(canonTf).filter((tf) => tf && !STANDARD.includes(tf)))].slice(0, LIMITS.favTfs);
+  if (favs.length) st.opts.tfs = favs;
+  if (ext?.state) {
+    const x = normSlices(raw?.x, ext.state, LIMITS.extState, ext.max);
+    if (Object.keys(x).length) st.x = x;
+  }
   return st;
 }
 
 // ---------------------------------------------------------------- export and ranges
-export function toCsv(bars, daily) {
-  const head = 'time,open,high,low,close,volume';
-  const line = (b) => `${daily ? new Date(b.timestamp).toISOString().slice(0, 10) : new Date(b.timestamp).toISOString()},${b.open},${b.high},${b.low},${b.close},${b.volume ?? ''}`;
+// `extra` — more columns after the candle ones: [{ name, values }] with one
+// value per bar (feature modules add them through the 'csv:columns' filter)
+export function toCsv(bars, daily, extra = []) {
+  const cols = (Array.isArray(extra) ? extra : []).filter((c) => c && Array.isArray(c.values));
+  const text = (v) => (v === null || v === undefined ? '' : String(v).replace(/[",\r\n]/g, ' '));
+  const head = `time,open,high,low,close,volume${cols.map((c) => `,${text(c.name)}`).join('')}`;
+  const line = (b, i) => `${daily ? new Date(b.timestamp).toISOString().slice(0, 10) : new Date(b.timestamp).toISOString()},${b.open},${b.high},${b.low},${b.close},${b.volume ?? ''}${cols.map((c) => `,${text(c.values[i])}`).join('')}`;
   return [head, ...bars.map(line)].join('\n');
 }
 
