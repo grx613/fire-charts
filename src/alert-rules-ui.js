@@ -12,11 +12,18 @@
 // and hands it to the provider.
 //
 // A rule alert as this file keeps it:
-//   { id, ref, tf, rule, every, intra, note, on, fired, ended }
+//   { id, ref, tf, rule, every, intra, note, on, fired, ended, script?, why?, repeat? }
 // tf — the interval it is counted on (the interval of the chart it was set
 // on); every — fires every time, not once; intra — counts the bar still in
 // progress; fired / ended — time in ms once it triggered or was taken off.
+// An alert on the user's own script (a line of it or one of its alert()
+// signals) has `script` — { lang, id, name, f, p }: the copy the host keeps
+// (f — fingerprint of its text, p — the input values) — and `why` when the
+// host paused it (the script got too heavy, say). The scripts module answers
+// what a chart's scripts are (ctx.pipe('scripts:alertable')), script-alerts.js
+// counts them the way the host does.
 import * as R from './alert-rules.js';
+import * as S from './script-alerts.js';
 import { INTERVALS } from './calc.js';
 import { sameFigure } from './features/alerts.js';
 import strings from './alert-rules.i18n.js';
@@ -30,13 +37,28 @@ const MARK = 'fcAlertMark';
 const cleanNote = (s) => String(s ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, NOTE_MAX);
 const stamp = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null);
 
+/** Why a host paused an alert on a script (the reasons of lib/alerts.js on the site; any other — 'run'). */
+export const SCRIPT_WHY = ['heavy', 'bars', 'run', 'errors', 'engine', 'feature', 'lost', 'data'];
+/** The copy of a script an alert says it has: { lang, id, name, f, p } — or null. */
+export function cleanScriptMeta(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !/^[A-Z0-9]{4,12}$/.test(raw.id)) return null;
+  const name = typeof raw.name === 'string' ? raw.name.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, S.SCRIPT_ALERT_LIMITS.name) : '';
+  return { lang: S.SCRIPT_LANGS.includes(raw.lang) ? raw.lang : 'fcs', id: raw.id, name, f: typeof raw.f === 'string' ? raw.f.slice(0, 32) : '', p: (Array.isArray(raw.p) ? raw.p : []).filter((v) => typeof v === 'number' && Number.isFinite(v)).slice(0, S.SCRIPT_ALERT_LIMITS.params) };
+}
 /** A rule alert from whatever the provider gave — or null for junk. */
 export function cleanRuleAlert(raw, ref = '') {
   if (!raw || typeof raw !== 'object') return null;
   const id = typeof raw.id === 'string' || typeof raw.id === 'number' ? String(raw.id).slice(0, 64) : '';
   const rule = R.cleanRule(raw.rule);
   if (!id || !rule || !INTERVALS.includes(raw.tf)) return null;
-  return { id, ref: typeof raw.ref === 'string' && raw.ref ? raw.ref : ref, tf: raw.tf, rule, every: Boolean(raw.every), intra: Boolean(raw.intra), note: cleanNote(raw.note), on: raw.on !== false, fired: stamp(raw.fired), ended: stamp(raw.ended) };
+  // A rule on a script needs its copy, and only such a rule has one
+  const script = R.scripted(rule) ? cleanScriptMeta(raw.script) : null;
+  if (R.scripted(rule) && !script) return null;
+  const out = { id, ref: typeof raw.ref === 'string' && raw.ref ? raw.ref : ref, tf: raw.tf, rule, every: Boolean(raw.every), intra: Boolean(raw.intra), note: cleanNote(raw.note), on: raw.on !== false, fired: stamp(raw.fired), ended: stamp(raw.ended) };
+  if (script) out.script = script;
+  if (typeof raw.why === 'string' && raw.why) out.why = SCRIPT_WHY.includes(raw.why) ? raw.why : 'run';
+  if (raw.repeat) out.repeat = true;
+  return out;
 }
 
 /** A drawing as a rule sees it: the name and as many points as the tool has. */
@@ -157,6 +179,8 @@ export const css = `
 const registered = new WeakSet();
 /** A pane of a small chart (a layout of many charts): marks are drawn without their bells there. */
 export const smallPane = (bounding) => bounding.width < 300;
+// The button "update to the new version of the script": two arrows in a circle (paths of ui.icon)
+const REFRESH = '<path d="M15.5 8A6 6 0 0 0 4.7 6.3M4.5 12a6 6 0 0 0 10.8 1.7"/><path d="M4.5 3v3.5H8M15.5 17v-3.5H12"/>';
 
 export function setupRules(ctx, base) {
   const { ui, K } = ctx;
@@ -269,18 +293,37 @@ export function setupRules(ctx, base) {
   // ---------------------------------------------------------------- words
   const sideName = (o) => (o.k === 'price' ? T('Price') : R.operandLabel(o));
   // The condition in words: "Trend line: price crosses the line upward", "RSI 14 crosses above 70"
+  // A signal of a script by its text, or by its number when it has none
+  const signalName = (text, i) => (text === 'alert()' ? T('any alert() call') : text === 'strategy' ? T('order fills of the strategy') : text ? fill(T('signal “{text}”'), { text }) : fill(T('signal {n}'), { n: i + 1 }));
+  // A signal in the list of the form: a Pine Script one by its kind — alertcondition() by its title, all the alert()
+  // calls together, the fills of a strategy (compat/alerts.js)
+  const signalTitle = (sg) => (sg.kind === 'calls' ? T('Any alert() call') : sg.kind === 'fills' ? T('Order fills of the strategy') : sg.title || sg.text || fill(T('signal {n}'), { n: sg.i + 1 }));
   function describe(rule) {
     if (rule.t === 'draw') {
       const phrase = { up: T('price crosses the line upward'), down: T('price crosses the line downward'), any: T('price crosses the line'), enter: T('price moves inside'), exit: T('price moves outside'), exitUp: T('price breaks out upward'), exitDown: T('price breaks out downward') }[rule.op];
       return `${toolTitle(rule.fig.n)}: ${phrase || rule.op}`;
     }
+    // The user's own script: its title first — "MA cross: Fast crosses above Slow"
+    const head = R.scripted(rule) && rule.s ? `${rule.s}: ` : '';
+    if (rule.t === 'sig') return head + signalName(rule.m, rule.i);
     const a = sideName(rule.a);
-    if (rule.op === 'enter') return fill(T('{a} enters the range {lo} – {hi}'), { a, lo: shortNumber(rule.lo), hi: shortNumber(rule.hi) });
-    if (rule.op === 'exit') return fill(T('{a} leaves the range {lo} – {hi}'), { a, lo: shortNumber(rule.lo), hi: shortNumber(rule.hi) });
-    if (rule.b.k === 'price') return fill(rule.op === 'up' ? T('{a} crosses above the price') : rule.op === 'down' ? T('{a} crosses below the price') : T('{a} crosses the price'), { a });
+    if (rule.op === 'enter') return head + fill(T('{a} enters the range {lo} – {hi}'), { a, lo: shortNumber(rule.lo), hi: shortNumber(rule.hi) });
+    if (rule.op === 'exit') return head + fill(T('{a} leaves the range {lo} – {hi}'), { a, lo: shortNumber(rule.lo), hi: shortNumber(rule.hi) });
+    if (rule.b.k === 'price') return head + fill(rule.op === 'up' ? T('{a} crosses above the price') : rule.op === 'down' ? T('{a} crosses below the price') : T('{a} crosses the price'), { a });
     const b = rule.b.k === 'num' ? shortNumber(rule.b.v) : R.operandLabel(rule.b);
-    return fill(rule.op === 'up' ? T('{a} crosses above {b}') : rule.op === 'down' ? T('{a} crosses below {b}') : T('{a} crosses {b}'), { a, b });
+    return head + fill(rule.op === 'up' ? T('{a} crosses above {b}') : rule.op === 'down' ? T('{a} crosses below {b}') : T('{a} crosses {b}'), { a, b });
   }
+  // Why the host paused an alert on a script
+  const whyText = (why) =>
+    ({
+      heavy: T('the script is too heavy to be checked on the server'),
+      bars: T('the script cannot be counted on the bars of this interval'),
+      errors: T('the script has errors'),
+      engine: T('scripts of this kind are not checked on the server yet'),
+      feature: T('the script uses data the check on the server does not have yet'),
+      lost: T('the copy of the script is lost'),
+      data: T('the script reads a symbol or an interval we do not have'),
+    })[why] || T('the script stopped counting');
   const modes = (a) => [a.every ? T('every time') : '', a.intra ? T('within the bar') : ''].filter(Boolean);
 
   // ---------------------------------------------------------------- forms
@@ -324,6 +367,10 @@ export function setupRules(ctx, base) {
   function tail(box, cell, getRule, { every = false, intra = false, note = '', submit = T('Add alert') } = {}) {
     const everySel = select([['0', T('Once')], ['1', T('Every time (at most once per bar)')]], every ? '1' : '0');
     const intraSel = select([['0', T('When the bar closes')], ['1', T('Within the bar')]], intra ? '1' : '0');
+    const everyRow = field(T('Trigger'), everySel);
+    const intraRow = field(T('Count it'), intraSel);
+    // A signal of a script that says itself how often it fires: the two choices are its
+    let fixed = null;
     const noteIn = ui.el('input', 'fc-in');
     noteIn.type = 'text';
     noteIn.maxLength = NOTE_MAX;
@@ -333,32 +380,54 @@ export function setupRules(ctx, base) {
     const info = ui.el('p', 'fc-alerts-msg fc-alerts-info');
     const go = ui.btn('fc-tb fc-alerts-add', ui.esc(submit));
     go.type = 'submit';
-    box.append(field(T('Trigger'), everySel), field(T('Count it'), intraSel), noteIn, info, go);
+    box.append(everyRow, intraRow, noteIn, info, go);
     // "Now" and "what it would have done on the bars of the chart" — by the very functions a server checks with
     const refresh = () => {
-      const { rule, error } = getRule();
+      const { rule, error, source = null, explain = null } = getRule();
       const lines = [`${T('It is counted on the interval of this chart')}: ${tfName(cell.st.tf)}`];
+      let blocked = false;
       if (rule) {
         try {
           const bars = barsOf(cell);
-          const now = R.watched(rule, bars, cell.st.tf);
-          if (now && rule.t === 'ind') lines.push(`${T('Now')}: ${sideName(rule.a)} = ${rule.a.k === 'price' ? base.fmt(now.x, cell) : shortNumber(now.x)}`);
-          const hits = R.occurrences(rule, bars, cell.st.tf, R.closedCount(bars, cell.st.tf));
-          lines.push(hits.length ? fill(T('Triggers on the bars of the chart: {n}, the last one {when}'), { n: hits.length, when: when(hits[hits.length - 1].at, cell.st.tf) }) : T('On the bars of the chart it would not have triggered once'));
+          const now = R.watched(rule, bars, cell.st.tf, null, source);
+          // A script is counted with the budget of the host: one that does not fit it cannot be set
+          if (source?.last && !source.last.ok) {
+            blocked = true;
+            lines.push(`${T('The server cannot count this script')}: ${explain ? explain(source.last.error) : source.last.error?.message || ''}`);
+          } else {
+            if (now && rule.t === 'ind') lines.push(`${T('Now')}: ${sideName(rule.a)} = ${rule.a.k === 'price' ? base.fmt(now.x, cell) : shortNumber(now.x)}`);
+            const hits = R.occurrences(rule, bars, cell.st.tf, R.closedCount(bars, cell.st.tf), null, source);
+            lines.push(hits.length ? fill(T('Triggers on the bars of the chart: {n}, the last one {when}'), { n: hits.length, when: when(hits[hits.length - 1].at, cell.st.tf) }) : T('On the bars of the chart it would not have triggered once'));
+          }
         } catch {
           // an indicator with odd parameters may fail on these bars: the form still works, the host has the last word
         }
         if (rule.t === 'draw' && rule.fig.n === 'segment') lines.push(T('A trend line is watched along its continuation to the right too'));
+        if (fixed) lines.push(fixed.text);
       } else if (error) lines.push(error);
       info.textContent = lines.join(' · ');
+      go.disabled = blocked;
     };
-    return { refresh, spec: () => ({ every: everySel.value === '1', intra: intraSel.value === '1', note: cleanNote(noteIn.value) }), go };
+    // modes — { every, intra, repeat } a script's signal fixes, or null (the user chooses); text — what to say about it
+    const setFixed = (modes, text = '') => {
+      fixed = modes ? { ...modes, text } : null;
+      everyRow.hidden = Boolean(fixed);
+      intraRow.hidden = Boolean(fixed);
+    };
+    const setModes = ({ every: e, intra: i } = {}) => {
+      if (typeof e === 'boolean') everySel.value = e ? '1' : '0';
+      if (typeof i === 'boolean') intraSel.value = i ? '1' : '0';
+    };
+    return { refresh, setFixed, setModes, spec: () => ({ every: fixed ? fixed.every : everySel.value === '1', intra: fixed ? fixed.intra : intraSel.value === '1', note: cleanNote(noteIn.value) }), go };
   }
 
-  // Indicators of the chart an alert can be set on: the engine's and the library's own
+  // Indicators of the chart an alert can be set on: the engine's, the library's own and the
+  // user's scripts (the scripts module answers what stands on the chart). `skipped` — the
+  // scripts that cannot have one, with the reason, for the bell in their legend
   function alertable(cell) {
     const seen = new Set();
     const out = [];
+    const skipped = new Map();
     for (const ind of cell.chart.getIndicators?.() || []) {
       if (!R.indicatorKnown(ind?.name)) continue;
       const p = R.indicatorParams(ind.name, ind.calcParams);
@@ -367,20 +436,42 @@ export function setupRules(ctx, base) {
       seen.add(key);
       out.push({ n: ind.name, p, lines: R.indicatorLines(ind.name, p), pane: ind.paneId || '' });
     }
-    return out;
+    const langs = entryOf(cell.st.ref).caps.scripts?.langs || [];
+    for (const e of ctx.pipe('scripts:alertable', [], cell) || []) {
+      if (!e || typeof e.name !== 'string' || !e.script) continue;
+      const facts = S.scriptFacts(e.script);
+      if (!langs.includes(e.lang || 'fcs')) skipped.set(e.name, 'engine');
+      else if (!facts.ok) skipped.set(e.name, facts.why);
+      if (skipped.has(e.name) || seen.has(e.name)) continue;
+      seen.add(e.name);
+      const values = Array.isArray(e.values) ? e.values.slice() : [];
+      const ind = (cell.chart.getIndicators?.() || []).find((x) => x?.name === e.name);
+      // The script counted the way the host counts it: the same budget and bars
+      const source = S.scriptSource(e.script, values, { key: S.fingerprint(e.src), budget: S.budgetOf(e.lang || 'fcs'), options: typeof e.options === 'function' ? e.options : null });
+      out.push({ n: e.name, p: values, lines: facts.lines.map(([k, title]) => [k, title || `#${Number(k.slice(1)) + 1}`]), signals: facts.signals, pane: ind?.paneId || '', script: e, source });
+    }
+    return { list: out, skipped };
   }
+  const scriptDenied = (why) =>
+    ({
+      engine: T('Alerts on scripts of this kind are not checked yet'),
+      feature: T('The server cannot check this script yet: it uses data the check does not have'),
+      nothing: T('The script has no lines or signals to set an alert on'),
+    })[why] || T('Fix the errors in the script first');
 
   function openIndicator(cell, picked = null) {
     if (!cell || !allowed(cell)) return;
-    const inds = alertable(cell);
-    if (picked && !R.indicatorKnown(picked.name)) return toast(T('There is no alert for this indicator yet'), { err: true });
+    const { list: inds, skipped } = alertable(cell);
+    if (picked && skipped.has(picked.name)) return toast(scriptDenied(skipped.get(picked.name)), { err: true });
+    if (picked && !inds.some((x) => x.n === picked.name)) return toast(T('There is no alert for this indicator yet'), { err: true });
     if (!inds.length) return toast(T('Add an indicator to the chart first'), { err: true });
     const ha = cell.st.type === 'heikin';
     ui.openDialog('fc-alerts-rule', (box) => {
       box.appendChild(ui.el('div', 'fc-alerts-h', `<b>${ui.esc(T('Alert on an indicator'))}</b><span>${ui.esc(`${base.symOf(cell)} · ${tfName(cell.st.tf)}`)}</span>`));
       const form = ui.el('form', 'fc-alerts-form');
-      const start = picked ? inds.findIndex((x) => x.n === picked.name && x.p.join(',') === R.indicatorParams(picked.name, picked.calcParams).join(',')) : 0;
-      const label = (x) => `${x.n}${x.p.length ? ` (${x.p.join(', ')})` : ''}`;
+      const start = picked ? inds.findIndex((x) => x.n === picked.name && (x.script || x.p.join(',') === R.indicatorParams(picked.name, picked.calcParams).join(','))) : 0;
+      // A script goes by its title (user text: set as text, not markup)
+      const label = (x) => `${x.script ? x.script.title : x.n}${x.p.length ? ` (${x.p.join(', ')})` : ''}`;
       const indSel = select(inds.map((x, i) => [String(i), label(x)]), String(Math.max(0, start)));
       const lineSel = select([]);
       const opSel = select([['up', T('crosses above')], ['down', T('crosses below')], ['any', T('crosses (either way)')], ['enter', T('enters the range')], ['exit', T('leaves the range')]], 'up');
@@ -388,18 +479,26 @@ export function setupRules(ctx, base) {
       const valueIn = number();
       const loIn = number();
       const hiIn = number();
+      const opRow = field(T('Condition'), opSel);
       const withRow = field(T('Compare with'), withSel);
       const valueRow = field(T('Value'), valueIn);
       const rangeRow = ui.el('div', 'fc-alerts-range');
       rangeRow.append(field(T('From'), loIn), field(T('To'), hiIn));
-      const operand = (i, l) => ({ k: 'ind', n: inds[i].n, p: inds[i].p, l });
-      // Everything the left side may be compared with: a number, the price, any other line on the chart
+      const lineTitle = (x, l) => x.lines.find(([k]) => k === l)?.[1] || l;
+      const operand = (i, l) => (inds[i].script ? { k: 'fcs', l, t: lineTitle(inds[i], l) } : { k: 'ind', n: inds[i].n, p: inds[i].p, l });
+      const cur = () => inds[Number(indSel.value)];
+      const isSignal = () => lineSel.value.startsWith('sig:');
+      // Everything the left side may be compared with: a number, the price, any other line on the
+      // chart — of the scripts, only the one in the form (an alert carries one script)
       const others = () => {
         const left = lineSel.value;
         const out = left === 'price' ? [] : [['num', T('a value')], ['price', T('the price')]];
-        inds.forEach((x, i) => x.lines.forEach(([l]) => {
-          if (!(left !== 'price' && String(i) === indSel.value && l === left)) out.push([`${i}:${l}`, R.operandLabel(operand(i, l))]);
-        }));
+        inds.forEach((x, i) => {
+          if (x.script && x !== cur()) return;
+          x.lines.forEach(([l]) => {
+            if (!(left !== 'price' && String(i) === indSel.value && l === left)) out.push([`${i}:${l}`, R.operandLabel(operand(i, l))]);
+          });
+        });
         return out;
       };
       const fillSelect = (sel, options, keep) => {
@@ -413,58 +512,85 @@ export function setupRules(ctx, base) {
         sel.value = options.some(([v]) => v === keep) ? keep : options[0]?.[0] ?? '';
       };
       const current = (o) => {
-        const now = R.watched({ t: 'ind', op: 'up', a: o, b: { k: 'num', v: 0 }, ...(ha ? { ha: 1 } : {}) }, barsOf(cell), cell.st.tf);
+        const now = R.watched({ t: 'ind', op: 'up', a: o, b: { k: 'num', v: 0 }, ...(ha ? { ha: 1 } : {}) }, barsOf(cell), cell.st.tf, null, cur().source || null);
         return now ? now.x : null;
       };
       const syncLines = () => {
-        const x = inds[Number(indSel.value)];
-        fillSelect(lineSel, [...x.lines.map(([l]) => [l, R.operandLabel(operand(Number(indSel.value), l))]), ['price', T('Price')]], lineSel.value);
+        const x = cur();
+        // A script's own signals (its alert() calls) come first: the condition is written in the script
+        const signals = (x.signals || []).map((sg) => [`sig:${sg.i}`, `${T('Signal')}: ${signalTitle(sg)}`]);
+        fillSelect(lineSel, [...signals, ...x.lines.map(([l]) => [l, R.operandLabel(operand(Number(indSel.value), l))]), ['price', T('Price')]], lineSel.value);
       };
+      let wasSignal = null;
       const syncRows = (prefill = false) => {
+        const signal = isSignal();
         const price = lineSel.value === 'price';
         // The price against a range is a matter of two price alerts
         for (const o of opSel.children) if (o.value === 'enter' || o.value === 'exit') o.disabled = price;
         if (price && (opSel.value === 'enter' || opSel.value === 'exit')) opSel.value = 'up';
         const range = opSel.value === 'enter' || opSel.value === 'exit';
         fillSelect(withSel, others(), withSel.value);
-        withRow.hidden = range;
-        valueRow.hidden = range || withSel.value !== 'num';
-        rangeRow.hidden = !range;
-        if (prefill && !price) {
+        opRow.hidden = signal;
+        withRow.hidden = range || signal;
+        valueRow.hidden = range || signal || withSel.value !== 'num';
+        rangeRow.hidden = !range || signal;
+        // A signal is a recurring thing: "every time" by default; the script may fix how often itself —
+        // per signal (a Pine Script: alertcondition() leaves it to the person, its alert() calls and the
+        // fills of a strategy say it), so the modes are set again on every other signal picked
+        const key = signal ? lineSel.value : '';
+        if (end && key !== wasSignal) {
+          const sg = signal ? cur().signals.find((x) => `sig:${x.i}` === lineSel.value) : null;
+          const modes = sg ? S.signalModes(sg.freq) : null;
+          end.setFixed(modes, modes ? fill(T('How often is set by the script: {how}'), { how: { bar: T('once per bar'), close: T('once per bar, at its close'), all: T('on every check') }[sg.freq] }) : '');
+          if (wasSignal === null || Boolean(key) !== Boolean(wasSignal)) end.setModes(signal ? { every: true } : { every: false });
+          wasSignal = key;
+        }
+        if (prefill && !price && !signal) {
           const v = current(operand(Number(indSel.value), lineSel.value));
           if (v !== null) valueIn.value = shortNumber(v);
         }
       };
       const getRule = () => {
         const i = Number(indSel.value);
-        const a = lineSel.value === 'price' ? { k: 'price' } : operand(i, lineSel.value);
+        const x = inds[i];
+        const own = x.script ? { source: x.source, explain: x.script.explain || null } : {};
         let raw;
-        if (opSel.value === 'enter' || opSel.value === 'exit') {
-          const lo = parse(loIn);
-          const hi = parse(hiIn);
-          if (lo === null || hi === null) return { rule: null, error: T('Enter a number') };
-          if (!(lo < hi)) return { rule: null, error: T('The lower bound must be below the upper one') };
-          raw = { t: 'ind', op: opSel.value, a, lo, hi };
+        if (isSignal()) {
+          const sg = x.signals.find((y) => `sig:${y.i}` === lineSel.value);
+          raw = { t: 'sig', i: sg.i, m: sg.text || sg.title, s: x.script.title };
         } else {
-          let b;
-          if (withSel.value === 'num') {
-            const v = parse(valueIn);
-            if (v === null) return { rule: null, error: T('Enter a number') };
-            b = { k: 'num', v };
-          } else if (withSel.value === 'price') b = { k: 'price' };
-          else {
-            const [j, l] = withSel.value.split(':');
-            b = operand(Number(j), l);
+          const a = lineSel.value === 'price' ? { k: 'price' } : operand(i, lineSel.value);
+          if (opSel.value === 'enter' || opSel.value === 'exit') {
+            const lo = parse(loIn);
+            const hi = parse(hiIn);
+            if (lo === null || hi === null) return { rule: null, error: T('Enter a number') };
+            if (!(lo < hi)) return { rule: null, error: T('The lower bound must be below the upper one') };
+            raw = { t: 'ind', op: opSel.value, a, lo, hi };
+          } else {
+            let b;
+            if (withSel.value === 'num') {
+              const v = parse(valueIn);
+              if (v === null) return { rule: null, error: T('Enter a number') };
+              b = { k: 'num', v };
+            } else if (withSel.value === 'price') b = { k: 'price' };
+            else {
+              const [j, l] = withSel.value.split(':');
+              b = operand(Number(j), l);
+            }
+            raw = { t: 'ind', op: opSel.value, a, b };
           }
-          raw = { t: 'ind', op: opSel.value, a, b };
+          if (x.script) raw.s = x.script.title;
         }
         if (ha) raw.ha = 1;
         const rule = R.cleanRule(raw);
-        return rule ? { rule } : { rule: null, error: T('Enter a number') };
+        if (!rule) return { rule: null, error: T('Enter a number') };
+        // Only a rule that reads the script takes it along (the price against a built-in line does not)
+        return R.scripted(rule) ? { rule, ...own } : { rule };
       };
-      form.append(field(T('Indicator'), indSel), field(T('Line'), lineSel), field(T('Condition'), opSel), withRow, valueRow, rangeRow);
+      form.append(field(T('Indicator'), indSel), field(T('Line'), lineSel), opRow, withRow, valueRow, rangeRow);
       // By default an indicator is judged by the bars that are complete
-      const end = tail(form, cell, getRule);
+      let end = null;
+      end = tail(form, cell, getRule);
       syncLines();
       syncRows(true);
       end.refresh();
@@ -486,8 +612,11 @@ export function setupRules(ctx, base) {
         ev.preventDefault();
         const { rule, error } = getRule();
         if (!rule) return toast(error || T('Enter a number'), { err: true });
+        const x = cur();
+        // The copy of the script the host keeps: its language, id, title, text and the values on this chart
+        const script = R.scripted(rule) && x.script ? { lang: x.script.lang || 'fcs', id: x.script.id, name: x.script.title, src: x.script.src, p: x.p.slice() } : null;
         end.go.disabled = true;
-        const made = await create(cell, { tf: cell.st.tf, rule, ...end.spec() });
+        const made = await create(cell, { tf: cell.st.tf, rule, ...end.spec(), ...(script ? { script } : {}) });
         end.go.disabled = false;
         if (made) ui.closePop();
       });
@@ -541,9 +670,25 @@ export function setupRules(ctx, base) {
     const kind = a.fired ? 'fired' : a.ended ? 'ended' : a.on ? 'on' : 'off';
     const row = ui.el('div', `fc-alerts-row fc-alerts-rule-row${kind === 'on' ? '' : ' fc-alerts-idle'}`);
     row.dataset.id = a.id;
-    const state = kind === 'fired' ? T('Triggered') : kind === 'ended' ? T('Ended') : kind === 'off' ? T('Paused') : '';
-    const text = [tfName(a.tf), describe(a.rule), ...modes(a), state, a.note].filter(Boolean).join(' · ');
+    const state = kind === 'fired' ? T('Triggered') : kind === 'ended' ? T('Ended') : kind === 'off' ? (a.why ? `${T('Paused')}: ${whyText(a.why)}` : T('Paused')) : '';
+    // An alert on a script counts the copy it was set with. The script was edited since —
+    // offer the new version; it is gone from "My indicators" — say the copy still works
+    const now = a.script && (kind === 'on' || kind === 'off') ? ctx.pipe('scripts:item', null, a.script.id) : null;
+    const edited = Boolean(now?.src && S.fingerprint(now.src) !== a.script.f);
+    const text = [tfName(a.tf), describe(a.rule), ...modes(a), state, edited ? T('the script was edited') : '', a.note].filter(Boolean).join(' · ');
     row.innerHTML = `${kind === 'fired' || kind === 'ended' ? base.ICON.done : kind === 'off' ? base.ICON.off : base.ICON.bell}<span title="${ui.esc(text)}">${ui.esc(text)}</span>`;
+    if (a.script && (kind === 'on' || kind === 'off')) {
+      if (edited) {
+        const up = ui.btn('fc-ib fc-alerts-upd', ui.icon(REFRESH), `${T('Update')}: ${T('The script was edited after the alert was set: count the new version')}`);
+        up.addEventListener('click', async () => {
+          up.disabled = true;
+          const got = await change(a, { script: { lang: now.lang || a.script.lang, id: a.script.id, name: now.title || a.script.name, src: now.src, p: a.script.p } });
+          if (got) toast(T('The alert counts the new version of the script'));
+          else up.disabled = false;
+        });
+        row.appendChild(up);
+      } else if (!now) row.title = T('The script is no longer in My indicators: the alert counts its own copy');
+    }
     if (kind === 'on' || kind === 'off') {
       const caps = entryOf(a.ref).caps;
       // A manual check exists only where the host checks nothing by itself (a test server)
@@ -653,9 +798,13 @@ export function setupRules(ctx, base) {
         // the continuation of a segment. Without its drawing the alert is drawn whole — it must not hang unseen
         const linked = drawingsOf(a.ref).some((d) => d.n === a.rule.fig.n);
         keep(a, cell.chart.createOverlay({ name: PATH, groupId: base.GROUP, lock: true, points: pointsOf(a.rule.fig), extendData: { ...data, fig: a.rule.fig.n, linked: linked && drawingsOf(a.ref).some((d) => sameFigure(a.rule.fig, d)) }, onRightClick: (e) => e.preventDefault?.() }));
-      } else if (a.rule.a.k === 'ind') {
-        // A level in the pane of the indicator: the number it is compared with, or the borders of the range
-        const ind = onChart.find((x) => x?.name === a.rule.a.n && R.indicatorParams(x.name, x.calcParams).join(',') === a.rule.a.p.join(','));
+      } else if (a.rule.a?.k === 'ind' || a.rule.a?.k === 'fcs') {
+        // A level in the pane of the indicator: the number it is compared with, or the borders of the range.
+        // A line of a script — in the pane of that script with the same values
+        const own = a.rule.a.k === 'fcs' ? ctx.pipe('scripts:item', null, a.script?.id)?.name : null;
+        const ind = own
+          ? onChart.find((x) => x?.name === own && (x.calcParams || []).join(',') === (a.script.p || []).join(','))
+          : onChart.find((x) => x?.name === a.rule.a.n && R.indicatorParams(x.name, x.calcParams).join(',') === a.rule.a.p.join(','));
         const levels = a.rule.op === 'enter' || a.rule.op === 'exit' ? [a.rule.lo, a.rule.hi] : a.rule.b.k === 'num' ? [a.rule.b.v] : [];
         if (!ind?.paneId) continue;
         for (const value of levels) cell.chart.createOverlay({ name: MARK, groupId: base.GROUP, paneId: ind.paneId, lock: true, points: [{ value }], extendData: data, onRightClick: (e) => e.preventDefault?.() });

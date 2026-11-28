@@ -118,6 +118,7 @@ State and charts
 | `ctx.save()` | Store the state (locally and through `sync`) after you changed it |
 | `ctx.store` | The module's own slice of the state, see [State](#state) |
 | `ctx.signedIn()` | Whether `sync.load()` reported a signed-in user |
+| `ctx.storageKey` | The `localStorage` key of the state when the terminal keeps it in the browser itself (the default storage), `null` when the host gave a `storage` of its own (a shared chart, a host's backend). A module that keeps bigger data in the browser by itself (IndexedDB — the texts of "My indicators") names it after this key, and keeps nothing there when it is `null` |
 | `ctx.normCell(raw)` | A clean state of one chart from any data (a template, a shared chart, a file): unknown fields dropped, sizes capped, the slices of feature modules (`cell.x`) passed through their normalizers. `null` when there is no valid symbol. Use it before you put a chart you did not create yourself into `ctx.tab().cells` or `ctx.state.tabs` |
 | `ctx.tab()` | State of the current tab: `{ id, layout, cells, on, name? }` |
 | `ctx.cells()` | Live charts of the current tab (the array is rebuilt on every `tab:change`) |
@@ -142,7 +143,7 @@ Data
 |---|---|
 | `ctx.symbolInfo(ref)` | `Promise<SymbolInfo \| null>` — cached `datafeed.resolveSymbol`. A symbol the datafeed does not know (it resolved to nothing) is remembered for an hour and not asked again; a call that threw is not remembered |
 | `ctx.symbolMissing(ref)` | `true` when the datafeed has said there is no such symbol — tell “no data” (mark the row, the line) from “could not load” (worth another try) |
-| `ctx.fetchBars(ref, tf, { before, limit })` | `Promise<{ symbol, bars, more, pending }>` — bars of any symbol straight from the datafeed, not tied to a chart and not filtered |
+| `ctx.fetchBars(ref, tf, { before, limit })` | `Promise<{ symbol, bars, more, pending }>` — bars of any symbol straight from the datafeed, not tied to a chart and not filtered. Equal calls that are on the way at the same moment are one call to the datafeed (a comparison line and a script that read the same symbol refresh on the same beat); every caller gets its own copy of the bars |
 | `ctx.pushBar(cell, bar)` | Give the chart one more bar: a newer one is appended, a bar with the time of the last one replaces it. Returns `false` before the first chunk is on the chart or for an older bar |
 
 Hooks and registries
@@ -244,7 +245,13 @@ Modules ask each other the same way. The strategy tester does not import the edi
 scripts: it asks `ctx.pipe('scripts:strategies', [], cell)` — the `scripts` module
 answers with the strategies that stand on the chart (compiled, with their parameter
 values) — sets parameters with `ctx.pipe('scripts:params', null, { id, cell, values })`
-and opens the editor with `ctx.emit('scripts:open', { id })`. A module that is not
+and opens the editor with `ctx.emit('scripts:open', { id })`. A strategy that reads other
+symbols comes with `options(bars)` — the third argument of `backtest()` with their bars
+for those candles — and `scripts:data` (`{ cell }`) says that such bars came or changed.
+The alerts on scripts (`alert-rules-ui.js`) ask `ctx.pipe('scripts:alertable', [], cell)`
+— the scripts on the chart: `{ id, name, lang, title, src, script, values, explain }` —
+and `ctx.pipe('scripts:item', null, id)` — a saved script by id, to tell whether it was
+edited after an alert was set on it. A module that is not
 there simply does not answer, and the value comes back as it was sent.
 
 A module that shows something tied to “now” can ask whether a chart is live the way the

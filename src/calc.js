@@ -34,6 +34,23 @@ export const beforeOf = (timestamp, daily) => (daily ? new Date(timestamp).toISO
 // bars of a shorter interval live in intervals.js
 export const periodOf = (tf) => tfPeriod(tf);
 export const isDaily = (tf) => tfDaily(tf);
+
+/** A box with no room to draw in: zero width or height (hidden, collapsed). */
+export const hiddenBox = (r) => !(r?.width >= 1 && r?.height >= 1);
+
+/**
+ * Is the last candle on screen (the chart follows the latest bar)? `range` —
+ * the engine's visible range, `count` — candles in the chart. A chart that
+ * shows the last candle stays there when its width changes: the engine alone
+ * keeps the left edge and loses the free room after the last candle, and a
+ * width that changes and comes back (a page scrollbar appears and goes) moved
+ * the candles out of sight.
+ */
+export function atRealTime(range, count) {
+  if (!range || !(count > 0)) return false;
+  const to = Number.isFinite(range.realTo) ? range.realTo : range.to;
+  return Number.isFinite(to) && to >= count;
+}
 export const INTERVALS = STANDARD;
 /** True for any interval id the terminal understands, a custom one included. */
 export const okInterval = (tf) => okTf(tf);

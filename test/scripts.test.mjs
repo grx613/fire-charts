@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import scripts, { SCRIPT_LIMITS, EXAMPLES, STARTER, normScripts, withScript, pruneInds, paramsOf, remapParams, toRows, figuresOf, runScript, dataKey, errorTemplates, errorText, indicatorName, scriptIdOf } from '../src/features/scripts.js';
 import { compile, ERRORS, LIMITS } from '../src/script.js';
+import { ERRORS as COMPAT_ERRORS } from '../src/compat/errors.js';
 import { normState, LIMITS as CORE } from '../src/calc.js';
 import { stateExt, translator } from '../src/plugins.js';
 import { LOCALES } from '../src/i18n.js';
@@ -57,15 +58,23 @@ test('a run becomes rows and figures of an engine indicator', () => {
   // a script that cannot run gives no rows and the error to show
   const failed = runScript(compile('plot(close +)'), bars, []);
   assert.deepEqual([failed.rows, failed.error.line, failed.error.code], [[], 1, 'E_UNEXPECTED']);
-  for (const src of [...Object.values(EXAMPLES), STARTER]) assert.equal(runScript(compile(src), bars, []).error, null);
+  // the examples that read another symbol or a daily series get the same bars as theirs
+  const chart = { symbol: 'X', interval: '1d' };
+  for (const src of [...Object.values(EXAMPLES), STARTER]) {
+    const s = compile(src);
+    assert.equal(runScript(s, bars, [], { ...chart, data: Object.fromEntries((s.requests?.([], chart) || []).map((r) => [r.key, bars])) }).error, null);
+  }
 });
 
-test('every error of the engine has a text in ru, es and fr', () => {
+test('every error of both engines has a text in ru, es and fr', () => {
   const places = (s) => [...s.matchAll(/\{([a-z]+)\}/g)].map((m) => m[1]).sort();
-  assert.deepEqual(errorTemplates((s) => s), { ...ERRORS });
+  // The Pine Script compatible engine (src/compat/errors.js): codes shared with the formula engine have its texts,
+  // E_RUNTIME is the text of the script itself
+  const own = Object.fromEntries(Object.entries(COMPAT_ERRORS).filter(([code]) => !Object.hasOwn(ERRORS, code) && code !== 'E_RUNTIME'));
+  assert.deepEqual(errorTemplates((s) => s), { ...ERRORS, ...own });
   for (const lang of ['ru', 'es', 'fr']) {
     const T = translator(lang, LOCALES[lang].strings, {}, scripts);
-    for (const [code, english] of Object.entries(ERRORS)) {
+    for (const [code, english] of Object.entries({ ...ERRORS, ...own })) {
       assert.notEqual(errorTemplates(T)[code], english, `${lang}: ${code}`);
       assert.deepEqual(places(errorTemplates(T)[code]), places(english), `${lang}: ${code}`);
     }

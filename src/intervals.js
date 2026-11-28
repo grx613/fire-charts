@@ -28,7 +28,8 @@ const MONDAY0 = Date.UTC(1970, 0, 5);
 const UNIT_MS = { s: SEC, min: MIN, h: HOUR, d: DAY, w: WEEK, mo: 31 * DAY };
 const UNIT_TYPE = { s: 'second', min: 'minute', h: 'hour', d: 'day', w: 'week', mo: 'month' };
 // The largest number of units a custom interval may have
-export const TF_MAX = { s: 59, min: 720, h: 23, d: 30, w: 52, mo: 12 };
+// (days up to a year, as in the time frames of Pine Script: "45D" of request.security() is a bar of 45 trading days)
+export const TF_MAX = { s: 59, min: 720, h: 23, d: 365, w: 52, mo: 12 };
 export const TF_UNITS = Object.keys(UNIT_MS);
 /** The ready-made intervals, shortest first. */
 export const STANDARD = ['1min', '5min', '10min', '15min', '30min', '1h', '4h', '1d', '1w', '1mo'];

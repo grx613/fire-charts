@@ -24,7 +24,7 @@ import * as BUILTIN from './features/index.js';
 import * as LAZY from './lazy.js';
 import * as EM from './embed.js';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.0';
 export { C as calc, LOCALES };
 /**
  * Built-in feature modules: features/index.js and the ones that load on
@@ -791,11 +791,14 @@ export async function createFireChart(root, opts = {}) {
     return left < every / 2 ? left + every : left;
   };
   // Bars of any symbol straight from the datafeed, past the cells and the
-  // filters (feature modules: comparison, replay and the like)
+  // filters (feature modules: comparison, replay, the series of scripts and
+  // the like). Equal calls that are on the way at the same moment are one
+  // request (sharedBars): a comparison line and a script that read the same
+  // symbol refresh it on the same beat
   async function fetchBars(ref, tf, { before = null, limit = CHUNK } = {}) {
     const info = await symbolInfo(ref);
     if (!info) throw new Error('symbol');
-    const got = (await feedBars({ symbol: info, tf, before, limit })) || {};
+    const got = (await sharedBars({ symbol: info, tf, before, limit })) || {};
     return { symbol: info, bars: Array.isArray(got.bars) ? got.bars : [], more: Boolean(got.more), pending: Boolean(got.pending) };
   }
   // One more bar for the chart: a newer one is appended, a bar with the time
@@ -1250,6 +1253,11 @@ export async function createFireChart(root, opts = {}) {
     });
     const cell = { i, st, box, head, holder, msg, chart, info: null, gen: 0, timer: 0, feed: null, raw: [], colors: new Map(), drawn: new Map(), selected: null, tool: null, silent: false, press: 0, menuSkip: 0 };
     if (EMB) embedCell(cell);
+    // Where the chart stands while it is on screen: at the last candle or not (resizeWatch)
+    chart.subscribeAction('onVisibleRangeChange', (range) => {
+      // the engine's own size lags behind the box: the box tells whether the chart is hidden now
+      if (!C.hiddenBox({ width: holder.clientWidth, height: holder.clientHeight })) cell.pin = { live: C.atRealTime(range, chart.getDataList().length), right: chart.getOffsetRightDistance?.() };
+    });
     box.addEventListener('pointerdown', () => activate(i), true);
     // The chart menu (filter 'menu'): a right click, or a finger held still for a moment
     holder.addEventListener('contextmenu', (e) => {
@@ -1444,7 +1452,23 @@ export async function createFireChart(root, opts = {}) {
   const resizeWatch = new ResizeObserver((entries) => {
     if (entries?.some((e) => e.target === topBar)) fitTop();
     if (entries && !entries.some((e) => e.target === grid)) return;
-    cells.forEach((c) => c.chart.resize());
+    // A hidden grid (a collapsed card, a parent with display: none) has no room:
+    // the engine lays the candles out on a zero width and loses its place in the
+    // history. Nothing to do while hidden; when the grid is back, a chart that
+    // stood at the last candle before (cell.pin, kept while on screen) goes there again
+    const box = entries?.find((e) => e.target === grid)?.contentRect || grid.getBoundingClientRect();
+    if (C.hiddenBox(box)) return;
+    cells.forEach((c) => {
+      const pin = c.pin || { live: C.atRealTime(c.chart.getVisibleRange?.(), c.chart.getDataList?.()?.length || 0), right: c.chart.getOffsetRightDistance?.() };
+      c.chart.resize();
+      if (!pin.live) return;
+      // The engine lays itself out on the next frame: back to the last candle after that
+      requestAnimationFrame(() => {
+        if (!cells.includes(c) || C.hiddenBox({ width: c.holder.clientWidth, height: c.holder.clientHeight })) return;
+        if (Number.isFinite(pin.right) && pin.right >= 0) c.chart.setOffsetRightDistance?.(pin.right);
+        c.chart.scrollToRealTime?.();
+      });
+    });
     // Embedded: the legends of indicators come and go with the height of the chart
     if (EMB && legendsNow() !== embedLegends) {
       embedLegends = legendsNow();
@@ -2673,6 +2697,10 @@ export async function createFireChart(root, opts = {}) {
     },
     save,
     signedIn: () => me,
+    // The browser storage key of the state when the terminal keeps it in localStorage itself (the
+    // default), null with a storage of the host's own: a module that keeps bigger data in the
+    // browser (IndexedDB) names it after this key, and keeps nothing there when it is null
+    storageKey: opts.storage || opts.storage === null ? null : storageKey,
     // Clean state of one chart, slices of feature modules (cell.x) included —
     // for a module that builds a chart from data it did not write itself
     normCell: (raw, fallbackRef) => normCell(raw, fallbackRef),

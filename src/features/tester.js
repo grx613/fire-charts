@@ -20,6 +20,7 @@
 //   bars  — how many candles to test at most (20,000 by default, up to 100,000)
 //   chunk — candles per history request (1000)
 //   docs  — address of the page with the rules of order filling
+//   pineDocs — the same for strategies in Pine Script (they are filled by the rules of that language)
 // State (state.x.tester): { open, view } — whether the panel is open and which
 // of its three views.
 // Events: 'tester:result' ({ cell, id, result }) — a test has been run
@@ -36,6 +37,8 @@ export const TESTER_LIMITS = { bars: 20000, maxBars: 100000, requests: 30, chunk
 export const TESTER_NAME = 'FCTESTER';
 export const TESTER_VIEWS = ['summary', 'equity', 'trades'];
 const DOCS_URL = 'https://github.com/grx613/fire-charts/blob/main/docs/SCRIPT.md#how-orders-are-filled';
+// A Pine Script strategy is filled by the rules of that language (compat/lib/strategy.js): another page, another line
+const PINE_DOCS_URL = 'https://github.com/grx613/fire-charts/blob/main/docs/COMPAT.md#how-orders-are-filled';
 // A pane smaller than this gets the marks only: no lines between entry and exit, no texts
 const SMALL_PANE = { w: 380, h: 150 };
 
@@ -309,6 +312,7 @@ export default {
     const cap = Math.max(100, Math.min(TESTER_LIMITS.maxBars, Math.floor(Number(ctx.config.bars)) || TESTER_LIMITS.bars));
     const chunk = Math.max(50, Math.min(5000, Math.floor(Number(ctx.config.chunk)) || TESTER_LIMITS.chunk));
     const docsUrl = typeof ctx.config.docs === 'string' && /^https?:\/\//.test(ctx.config.docs) ? ctx.config.docs : DOCS_URL;
+    const pineDocsUrl = typeof ctx.config.pineDocs === 'string' && /^https?:\/\//.test(ctx.config.pineDocs) ? ctx.config.pineDocs : PINE_DOCS_URL;
     const txt = (tag, cls, text) => {
       const n = ui.el(tag, cls);
       n.textContent = String(text ?? '');
@@ -426,7 +430,8 @@ export default {
         if (token !== rec.token || rec.key !== keyOf(cell) || !ctx.cells().includes(cell)) return;
         const bars = barsOf(cell, rec);
         const before = rec.result?.ok && rec.id === item.id ? rec.result : null;
-        rec.result = backtest(item.script, bars, item.values);
+        // A strategy that reads other symbols gets their bars for these candles from "My indicators"
+        rec.result = backtest(item.script, bars, item.values, typeof item.options === 'function' ? item.options(bars) : undefined);
         rec.bars = bars;
         // A test run again on new candles keeps the trade the user has picked and the length of the list
         const same = before && rec.result.ok && rec.picked >= 0 && (before.trades[rec.picked] || before.open)?.entryTime === (rec.result.trades[rec.picked] || rec.result.open)?.entryTime;
@@ -799,7 +804,7 @@ export default {
       tip.textContent = `${when(rec.bars[i]?.timestamp, eq.cell.st.tf)} · ${T('equity')} ${money(res.equity[i])} · ${T('drawdown')} ${pct(-shape.falls[k] * 100 || 0, false)}`;
     }
 
-    const REASONS = { signal: T('signal'), stop: T('stop'), target: T('target'), trail: T('trailing stop'), reverse: T('reversal'), liquidation: T('account emptied') };
+    const REASONS = { signal: T('signal'), stop: T('stop'), target: T('target'), trail: T('trailing stop'), reverse: T('reversal'), liquidation: T('account emptied'), margin: T('margin call'), risk: T('risk rule') };
     function renderTrades(res, rec, cell) {
       if (!res.trades.length && !res.open) return [message('', T('The strategy made no trades on these candles.'))];
       const tf = cell.st.tf;
@@ -880,9 +885,10 @@ export default {
       else if (rec.more && rec.bars.length >= cap) range += ` · ${T('the latest {n} candles: the limit of one test').replace('{n}', num(cap, { digits: 0 }))}`;
       else if (!rec.more) range += ` · ${T('all the history there is for this interval')}`;
       foot.appendChild(txt('div', '', range));
-      const rules = txt('div', 'fc-tester-rules', `${T('An order is filled on the candle after the signal. If a stop and a target are both within one candle, the stop is counted.')} `);
+      const pine = res.config?.rules === 'pine';
+      const rules = txt('div', 'fc-tester-rules', `${pine ? T('Pine Script rules: a market order is filled at the open of the next candle; inside a candle the price goes first to the extreme nearer to the open.') : T('An order is filled on the candle after the signal. If a stop and a target are both within one candle, the stop is counted.')} `);
       const link = txt('a', '', T('The rules of the test'));
-      link.href = docsUrl;
+      link.href = pine ? pineDocsUrl : docsUrl;
       link.target = '_blank';
       link.rel = 'noopener';
       rules.appendChild(link);
@@ -985,6 +991,8 @@ export default {
     ctx.on('scripts:strategy', (cell) => soon(cell, 0));
     ctx.on('scripts:apply', ({ cell }) => cell && soon(cell, 0));
     ctx.on('scripts:change', () => computeAll());
+    // The bars of other symbols a strategy reads came or changed
+    ctx.on('scripts:data', ({ cell } = {}) => cell && recs.get(cell)?.strategies.length && soon(cell, 300));
     ctx.on('replay:change', () => ctx.cells().forEach((cell) => recs.get(cell)?.strategies.length && soon(cell, 300)));
     ctx.on('theme', () => {
       palette = null;

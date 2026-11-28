@@ -27,6 +27,16 @@
 // - Size, nesting, number of outputs and the amount of work per run are capped
 //   by LIMITS. Going over a cap is an error with a code, never a hang.
 // - compile() and run() do not throw: problems come back as { ok: false, errors }.
+//
+// other(x, symbol?, interval?) — x over the bars of another symbol or interval —
+// is the only thing that needs more than the chart's bars: compile() lists what
+// a script needs (requires; requests() makes it concrete for a chart), the host
+// loads it and gives it to run(bars, values, { symbol, interval, data }). The
+// contract and the alignment in time are in script-data.js (pure functions,
+// with intervals.js — the only other files the engine relies on), so that any
+// other engine with the same interface can share them.
+import { DATA_LIMITS, DATA_ERRORS, alignIndex, alignValues, concreteRequests, okSymbol, requestKey, requestLabel, shorterTf } from './script-data.js';
+import { canonTf } from './intervals.js';
 
 export const SCRIPT_VERSION = 1;
 
@@ -41,7 +51,13 @@ export const LIMITS = Object.freeze({
   plots: 32, // plot() and hist() calls together
   hlines: 32, // hline() calls
   markers: 16, // marker() calls
+  labels: 16, // label() calls
+  labelText: 40, // characters in the text of a label() or the title of a table() row
+  fills: 16, // fill(), background() and barcolor() calls together
+  rows: 12, // table() calls
+  alerts: 16, // alert() calls
   orders: 16, // long(), short() and exit() calls together
+  data: DATA_LIMITS.perScript, // other symbols and intervals of other() — distinct pairs
   trades: 20000, // closed trades in one run() of a strategy
   args: 10, // arguments of min(), max(), avg()
   errors: 20, // errors reported by one compile()
@@ -111,6 +127,24 @@ export const ERRORS = Object.freeze({
   E_ORDER_PRICE: '{name}(): give "limit" or "stop", not both',
   E_ORDER_STATE: '{name}(): "{arg}" cannot take a history function of the position state — only the state itself, arithmetic and [n]',
   E_TRADES: 'The strategy makes more than {max} trades: test fewer candles',
+  E_LABEL_CALLS: 'Too many {name}() calls: the limit is {max}',
+  E_LABEL_TEXT: '{name}(): the text is longer than {max} characters',
+  E_LABEL_VALUE: '{name}(): the text asks for a value, but no value is given',
+  E_LABEL_OVERLAY: '{name}() colors the candles: add overlay(true)',
+  E_DATA_LIMIT: 'A script may use at most {max} other symbols and intervals',
+  E_DATA_SYMBOL: '{name}(): "{text}" is not a symbol',
+  E_DATA_INTERVAL: '{name}(): "{text}" is not an interval: write 1min, 5min, 1h, 4h, 1d, 1w, 1mo or one of your own like 45min, 3h, 2d',
+  E_DATA_SAME: '{name}(): give another symbol or another interval',
+  E_DATA_NESTED: '{name}() cannot be used inside the formula of another {name}()',
+  E_DATA_STATE: '{name}(): the formula cannot use the state of the position',
+  E_DATA_LOWER: '{name}(): the interval {text} is shorter than the interval of the chart — use the same one or a longer one',
+  E_DATA_CHART: '{name}(): the symbol and the interval of the chart are not known',
+  E_DATA_WAIT: 'Waiting for the data of {text}',
+  E_DATA_MISSING: 'There is no symbol {text}',
+  E_DATA_NO_INTERVAL: 'There are no bars of {text}',
+  E_DATA_FAILED: 'Could not load the data of {text}',
+  E_DATA_TOO_MANY: 'Too many other symbols and intervals on this chart: the limit is {max}',
+  E_ALERT_MANY: 'Too many alert() calls: the limit is {max}',
   E_INTERNAL: 'Internal error',
 });
 
@@ -139,7 +173,12 @@ const RESERVED = new Set(KEYWORDS);
 const SERIES_SET = new Set(SERIES);
 const STATE_SET = new Set(STATE);
 const LINE_STYLES = ['solid', 'dashed', 'dotted'];
-const MARKER_SHAPES = ['up', 'down'];
+const MARKER_SHAPES = ['up', 'down', 'circle', 'square', 'diamond', 'cross', 'xcross', 'flag'];
+const PLACES = ['above', 'below'];
+const LABEL_SHAPES = ['callout', 'box', 'text'];
+const LABEL_SIZES = ['small', 'normal', 'large'];
+// A label text asks for its value: "{}" or "{value}" (as in alert()) — the value, "{+}" — the value with its sign
+const wantsValue = (text) => text.includes('{}') || text.includes('{+}') || text.includes('{value}');
 
 // ---------------------------------------------------------------- errors
 class ScriptError extends Error {
@@ -1098,6 +1137,116 @@ def('min', 'math', [P('a', 'x'), P('b', 'x'), P('more', 'x', true, true)], 'same
 def('max', 'math', [P('a', 'x'), P('b', 'x'), P('more', 'x', true, true)], 'same', (rt, list) => fold(rt, list, (a, b) => Math.max(a, b)));
 def('avg', 'math', [P('a', 'x'), P('b', 'x'), P('more', 'x', true, true)], 'same', (rt, list) => map2(rt, fold(rt, list, (a, b) => a + b), list.length, (s, k) => s / k));
 
+// ---------------------------------------------------------------- other symbols and intervals
+// other(x, symbol?, interval?) — the formula x over the bars of another symbol
+// and/or interval, put on the candles of the chart: on every candle — x on the
+// latest bar of that series that is complete by the end of the candle
+// (alignIndex, script-data.js), so a daily value on an hourly chart is the one
+// of the last finished day. The symbol and the interval are texts known before
+// the run: compile() lists them (requires), the host loads the bars and gives
+// them to run() (options.data). x is never calculated over the chart's own
+// bars: the call gets its argument as it is (lazy) and runs it in a runtime of
+// its own over the other bars. A name that x uses stands for its formula there:
+// with `fast = ema(close, 12)`, `other(fast, "SPY")` is the EMA of SPY.
+function usesOther(node, seen) {
+  if (!node || typeof node !== 'object' || seen.has(node)) return false;
+  seen.add(node);
+  switch (node.t) {
+    case 'call':
+      return node.name === 'other' || (node.args || []).some((a) => usesOther(a, seen));
+    case 'id':
+      return usesOther(node.src, seen);
+    case 'un':
+      return usesOther(node.a, seen);
+    case 'bin':
+      return usesOther(node.a, seen) || usesOther(node.b, seen);
+    case 'ter':
+      return usesOther(node.c, seen) || usesOther(node.a, seen) || usesOther(node.b, seen);
+    case 'idx':
+      return usesOther(node.a, seen) || usesOther(node.n, seen);
+    default:
+      return false;
+  }
+}
+// The bars of a request in one run: a runtime of their own and their place on the chart's candles
+function feedOf(rt, call) {
+  const ready = rt.feeds.get(call.feed);
+  if (ready) return ready;
+  const name = call.name;
+  const req = rt.requires[call.feed];
+  const symbol = req.symbol || rt.chart.symbol;
+  const tf = req.interval || rt.chart.interval;
+  // Without the interval of the chart the end of its candle is not known, and without that — what is complete
+  if (!symbol || !tf || !rt.chart.interval) throw fail('E_DATA_CHART', call, { name });
+  if (shorterTf(tf, rt.chart.interval)) throw fail('E_DATA_LOWER', call, { name, text: tf });
+  const key = requestKey(symbol, tf);
+  const text = requestLabel(symbol, tf);
+  let entry = rt.data !== null && typeof rt.data === 'object' && Object.hasOwn(rt.data, key) ? rt.data[key] : null;
+  // The chart's own symbol on its own interval: its bars are the run's
+  if ((entry === null || entry === undefined) && symbol === rt.chart.symbol && tf === rt.chart.interval) entry = rt.bars;
+  if (entry === null || entry === undefined) throw fail('E_DATA_WAIT', call, { text });
+  if (!Array.isArray(entry)) {
+    const max = Number.isInteger(entry?.max) && entry.max > 0 ? entry.max : DATA_LIMITS.perChart;
+    const code = DATA_ERRORS[entry?.error] || 'E_DATA_FAILED';
+    // "There is no symbol SPY" — the interval does not matter there
+    throw fail(code, call, { text: code === 'E_DATA_MISSING' ? symbol : text, max });
+  }
+  if (entry.length > LIMITS.bars) throw fail('E_BARS', call, { max: LIMITS.bars });
+  const child = {
+    n: entry.length, ops: rt.ops, budget: rt.budget, at: call, vars: rt.vars, series: new Map(), scratch: [], price: null,
+    inputs: rt.inputs, outputs: rt.outputs, plots: [], hlines: [], markers: [], pre: null, slots: [], past: null, strategy: null, inline: null,
+  };
+  readBars(child, entry);
+  // A name stands for its formula over these bars; each formula is calculated once per run
+  const memo = new Map();
+  child.inline = (node) => {
+    if (!node.src) return rt.vars.get(node.name);
+    if (memo.has(node.src)) return memo.get(node.src);
+    const v = evaluate(node.src, child);
+    memo.set(node.src, v);
+    return v;
+  };
+  spend(child, rt.n + child.n);
+  rt.ops = child.ops;
+  const feed = { child, idx: alignIndex(rt.price.time, rt.chart.interval, child.price.time, tf) };
+  rt.feeds.set(call.feed, feed);
+  return feed;
+}
+def('other', 'data', [X, P('symbol', 'text', true), P('interval', 'text', true)], 'series',
+  (rt, [x], call) => {
+    const { child, idx } = feedOf(rt, call);
+    child.ops = rt.ops;
+    let v;
+    try {
+      v = evaluate(x, child);
+    } finally {
+      rt.ops = child.ops;
+    }
+    rt.at = call;
+    spend(rt, rt.n);
+    return alignValues(v, idx);
+  },
+  (c, call, [x, symbol, interval]) => {
+    const name = call.name;
+    const sym = symbol ? c.textOf(symbol).trim() : '';
+    const text = interval ? c.textOf(interval).trim() : '';
+    if (sym && !okSymbol(sym)) throw fail('E_DATA_SYMBOL', symbol, { name, text: clip(sym) });
+    const tf = text ? canonTf(text) : null;
+    if (text && !tf) throw fail('E_DATA_INTERVAL', interval, { name, text: clip(text) });
+    if (!sym && !tf) throw symbol || interval ? fail('E_DATA_SAME', call, { name }) : fail('E_ARG_MISSING', call, { name, arg: 'symbol' });
+    if (x.late) throw fail('E_DATA_STATE', x, { name });
+    if (usesOther(x, new Set())) throw fail('E_DATA_NESTED', x, { name });
+    let k = c.requires.findIndex((r) => r.symbol === (sym || null) && r.interval === tf);
+    if (k < 0) {
+      if (c.requires.length >= LIMITS.data) throw fatal('E_DATA_LIMIT', call, { max: LIMITS.data });
+      k = c.requires.length;
+      c.requires.push({ symbol: sym || null, interval: tf });
+    }
+    call.feed = k;
+  });
+// The argument x is not calculated over the chart's bars: the call runs it itself
+FUNCS.get('other').lazy = true;
+
 // Settings and outputs are described at compile time (check) and filled at run time (run)
 const optionOf = (c, call, param, node, list) => {
   const v = c.textOf(node);
@@ -1146,18 +1295,20 @@ const plotter = (type) => [
     if (color instanceof Colors) out.colors = colorsOf(rt, color);
     rt.plots[call.slot] = out;
   },
-  (c, call, [x, title, color, width, style]) => {
+  (c, call, [x, title, color, width, style, join]) => {
     if (c.outputs.plots.length >= LIMITS.plots) throw fatal('E_PLOTS', call, { max: LIMITS.plots });
     const out = { type, title: titleOf(c, title, x), color: color ? c.colorOf(call, 'color', color) : null, dynamicColor: Boolean(color && c.typeOf(color) === 'colors') };
     if (type === 'line') {
       out.width = width ? widthOf(c, call, width) : 1;
       out.style = style ? optionOf(c, call, 'style', style, LINE_STYLES) : 'solid';
+      // join = true: the line goes on over the candles without a value instead of breaking
+      if (join && join.v === 1) out.join = true;
     }
     call.slot = c.outputs.plots.length;
     c.outputs.plots.push(out);
   },
 ];
-def('plot', 'output', [P('series', 'x'), P('title', 'text', true), P('color', 'color', true), P('width', 'lit', true), P('style', 'text', true)], 'void', ...plotter('line'));
+def('plot', 'output', [P('series', 'x'), P('title', 'text', true), P('color', 'color', true), P('width', 'lit', true), P('style', 'text', true), P('join', 'bool', true)], 'void', ...plotter('line'));
 def('hist', 'output', [P('series', 'x'), P('title', 'text', true), P('color', 'color', true)], 'void', ...plotter('hist'));
 def('hline', 'output', [P('value', 'n'), P('title', 'text', true), P('color', 'color', true), P('width', 'lit', true), P('style', 'text', true)], 'void',
   (rt, [v], call) => {
@@ -1174,24 +1325,200 @@ def('hline', 'output', [P('value', 'n'), P('title', 'text', true), P('color', 'c
       style: style ? optionOf(c, call, 'style', style, LINE_STYLES) : 'dashed',
     });
   });
-def('marker', 'output', [P('condition', 'x'), P('shape', 'text', true), P('title', 'text', true), P('color', 'color', true)], 'void',
+def('marker', 'output', [P('condition', 'x'), P('shape', 'text', true), P('title', 'text', true), P('color', 'color', true), P('position', 'text', true)], 'void',
   (rt, [c], call) => {
     spend(rt, rt.n * 2);
-    const at = [];
-    if (isNum(c)) {
-      if (truthy(c)) for (let i = 0; i < rt.n; i++) at.push(i);
-    } else {
-      for (let i = 0; i < rt.n; i++) if (truthy(c[i])) at.push(i);
-    }
-    rt.markers[call.slot] = { ...rt.outputs.markers[call.slot], at };
+    rt.markers[call.slot] = { ...rt.outputs.markers[call.slot], at: hitsOf(rt, c) };
   },
-  (c, call, [, shape, title, color]) => {
+  (c, call, [, shape, title, color, position]) => {
     if (c.outputs.markers.length >= LIMITS.markers) throw fatal('E_MARKERS', call, { max: LIMITS.markers });
     if (color && c.typeOf(color) === 'colors') throw fail('E_ARG_COLOR', color, { name: call.name, arg: 'color' });
     const sh = shape ? optionOf(c, call, 'shape', shape, MARKER_SHAPES) : 'up';
     call.slot = c.outputs.markers.length;
-    // An up arrow goes under the candle, a down arrow — above it
-    c.outputs.markers.push({ shape: sh, position: sh === 'up' ? 'below' : 'above', title: titleOf(c, title, null), color: color ? c.colorOf(call, 'color', color) : null });
+    // An up arrow goes under the candle, a down arrow and the other shapes — above it, unless the script says where
+    const place = position ? optionOf(c, call, 'position', position, PLACES) : sh === 'up' ? 'below' : 'above';
+    c.outputs.markers.push({ shape: sh, position: place, title: titleOf(c, title, null), color: color ? c.colorOf(call, 'color', color) : null });
+  });
+
+// ---------------------------------------------------------------- labels, areas, bar colors, the table
+// Their result is the output format of docs/API.md ("Script output"), the same
+// for any engine the chart runs; the chart draws it (features/scripts.js)
+function hitsOf(rt, c) {
+  const at = [];
+  if (isNum(c)) {
+    if (truthy(c)) for (let i = 0; i < rt.n; i++) at.push(i);
+  } else {
+    for (let i = 0; i < rt.n; i++) if (truthy(c[i])) at.push(i);
+  }
+  return at;
+}
+const valueAt = (v, i) => {
+  const x = isNum(v) ? v : v[i];
+  return x - x === 0 ? x : null;
+};
+// The per-bar color of a Colors value as '#hex' or null
+const colorAt = (v, hex, i) => (v.idx[i] ? hex[v.idx[i] - 1] : null);
+// The cap shared by fill(), background() and barcolor()
+const areaCheck = (c, call) => {
+  const o = c.outputs;
+  if (o.fills.length + o.backgrounds.length + o.bars.length >= LIMITS.fills) throw fatal('E_LABEL_CALLS', call, { name: call.name, max: LIMITS.fills });
+};
+const opacityOf = (c, call, node) => {
+  if (!node) return null;
+  const v = c.numberOf(node);
+  if (!(v >= 1 && v <= 100)) throw fail('E_ARG_RANGE', node, { name: call.name, arg: 'opacity', min: 1, max: 100 });
+  return v / 100;
+};
+const digitsCheck = (c, call, node) => {
+  const v = node ? c.numberOf(node) : undefined;
+  if (v !== undefined && !(Math.floor(v) >= 0 && Math.floor(v) <= 10)) throw fail('E_ARG_RANGE', node, { name: call.name, arg: 'digits', min: 0, max: 10 });
+};
+const digitsRun = (rt, digits, call) => {
+  if (digits === undefined) return null;
+  const d = Math.floor(digits);
+  if (!(d >= 0 && d <= 10)) throw fail('E_ARG_RANGE', rt.at, { name: call.name, arg: 'digits', min: 0, max: 10 });
+  return d;
+};
+// A text in quotes, a name of one, or a choice between texts: every text it may take, with its place
+const textsOf = (c, call, node, param) => {
+  const info = node.info;
+  if (info.ty === 'str') return [[info.text, node]];
+  if (info.ty === 'colors') return [...info.palette];
+  throw fail('E_ARG_TEXT', node, { name: call.name, arg: param });
+};
+
+def('label', 'output', [P('when', 'x'), P('text', 'texts'), P('value', 'x', true), P('y', 'x', true), P('position', 'text', true), P('shape', 'text', true), P('color', 'color', true), P('textcolor', 'color', true), P('size', 'text', true), P('digits', 'n', true)], 'void',
+  (rt, [when, text, value, y, , , color, , , digits], call) => {
+    const d = digitsRun(rt, digits, call);
+    spend(rt, rt.n * 2);
+    const at = hitsOf(rt, when);
+    spend(rt, at.length * 4);
+    const o = rt.outputs.labels[call.slot];
+    const out = { text: o.text, position: o.position, shape: o.shape, size: o.size, color: o.color, textColor: o.textColor, digits: d, at };
+    if (text instanceof Colors) out.texts = at.map((i) => (text.idx[i] ? text.list[text.idx[i] - 1] : ''));
+    if (value !== undefined) out.values = at.map((i) => valueAt(value, i));
+    if (y !== undefined) out.y = at.map((i) => valueAt(y, i));
+    if (color instanceof Colors) {
+      const hex = color.list.map(colorOf);
+      out.colors = at.map((i) => colorAt(color, hex, i));
+    }
+    rt.labels[call.slot] = out;
+  },
+  (c, call, [, text, value, y, position, shape, color, textcolor, size, digits]) => {
+    if (c.outputs.labels.length >= LIMITS.labels) throw fatal('E_LABEL_CALLS', call, { name: call.name, max: LIMITS.labels });
+    const texts = textsOf(c, call, text, 'text');
+    for (const [t, at] of texts) {
+      if (t.length > LIMITS.labelText) throw fail('E_LABEL_TEXT', at, { name: call.name, max: LIMITS.labelText });
+      if (!value && wantsValue(t)) throw fail('E_LABEL_VALUE', at, { name: call.name });
+    }
+    if (textcolor && c.typeOf(textcolor) === 'colors') throw fail('E_ARG_COLOR', textcolor, { name: call.name, arg: 'textcolor' });
+    digitsCheck(c, call, digits);
+    call.slot = c.outputs.labels.length;
+    c.outputs.labels.push({
+      text: c.typeOf(text) === 'str' ? c.textOf(text) : null,
+      dynamicText: c.typeOf(text) !== 'str',
+      position: position ? optionOf(c, call, 'position', position, PLACES) : 'above',
+      shape: shape ? optionOf(c, call, 'shape', shape, LABEL_SHAPES) : 'callout',
+      size: size ? optionOf(c, call, 'size', size, LABEL_SIZES) : 'normal',
+      color: color ? c.colorOf(call, 'color', color) : null,
+      dynamicColor: Boolean(color && c.typeOf(color) === 'colors'),
+      textColor: textcolor ? c.colorOf(call, 'textcolor', textcolor) : null,
+      hasValue: Boolean(value),
+      hasY: Boolean(y),
+    });
+  });
+def('fill', 'output', [P('a', 'x'), P('b', 'x'), P('color', 'color', true), P('opacity', 'lit', true), P('when', 'x', true)], 'void',
+  (rt, [a, b, color, , when], call) => {
+    spend(rt, rt.n * 4);
+    const o = rt.outputs.fills[call.slot];
+    const out = { color: o.color, opacity: o.opacity, a: valuesOf(rt, a), b: valuesOf(rt, b) };
+    if (color instanceof Colors) out.colors = colorsOf(rt, color);
+    if (when !== undefined) out.when = Array.from({ length: rt.n }, (_, i) => truthy(isNum(when) ? when : when[i]));
+    rt.fills[call.slot] = out;
+  },
+  (c, call, [, , color, opacity]) => {
+    areaCheck(c, call);
+    call.slot = c.outputs.fills.length;
+    c.outputs.fills.push({ color: color ? c.colorOf(call, 'color', color) : null, dynamicColor: Boolean(color && c.typeOf(color) === 'colors'), opacity: opacityOf(c, call, opacity) });
+  });
+def('background', 'output', [P('when', 'x'), P('color', 'color', true), P('opacity', 'lit', true)], 'void',
+  (rt, [when, color], call) => {
+    spend(rt, rt.n * 2);
+    const o = rt.outputs.backgrounds[call.slot];
+    const out = { color: o.color, opacity: o.opacity, at: hitsOf(rt, when) };
+    if (color instanceof Colors) {
+      const hex = color.list.map(colorOf);
+      out.colors = out.at.map((i) => colorAt(color, hex, i));
+    }
+    rt.backgrounds[call.slot] = out;
+  },
+  (c, call, [, color, opacity]) => {
+    areaCheck(c, call);
+    call.slot = c.outputs.backgrounds.length;
+    c.outputs.backgrounds.push({ color: color ? c.colorOf(call, 'color', color) : null, dynamicColor: Boolean(color && c.typeOf(color) === 'colors'), opacity: opacityOf(c, call, opacity) });
+  });
+def('barcolor', 'output', [P('color', 'color'), P('when', 'x', true)], 'void',
+  (rt, [color, when]) => {
+    spend(rt, rt.n * 2);
+    const list = rt.barColors || (rt.barColors = new Array(rt.n).fill(null));
+    const hex = color instanceof Colors ? color.list.map(colorOf) : null;
+    const fixed = hex ? null : colorOf(color);
+    // A later barcolor() paints over an earlier one on the candles where it has a color
+    for (let i = 0; i < rt.n; i++) {
+      if (when !== undefined && !truthy(isNum(when) ? when : when[i])) continue;
+      const v = hex ? colorAt(color, hex, i) : fixed;
+      if (v) list[i] = v;
+    }
+  },
+  (c, call, [color]) => {
+    areaCheck(c, call);
+    c.colorOf(call, 'color', color);
+    if (!c.barsAt) c.barsAt = call;
+    c.outputs.bars.push({ color: c.typeOf(color) === 'str' ? colorOf(c.textOf(color)) : null, dynamicColor: c.typeOf(color) === 'colors' });
+  });
+def('table', 'output', [P('value', 'x'), P('title', 'text', true), P('color', 'color', true), P('digits', 'n', true)], 'void',
+  (rt, [x, , color, digits], call) => {
+    const last = rt.n - 1;
+    const o = rt.outputs.table[call.slot];
+    const hex = color instanceof Colors ? color.list.map(colorOf) : null;
+    rt.table[call.slot] = {
+      title: o.title,
+      value: last >= 0 ? valueAt(x, last) : null,
+      color: hex ? (last >= 0 ? colorAt(color, hex, last) : null) : o.color,
+      digits: digitsRun(rt, digits, call),
+    };
+  },
+  (c, call, [x, title, color, digits]) => {
+    if (c.outputs.table.length >= LIMITS.rows) throw fatal('E_LABEL_CALLS', call, { name: call.name, max: LIMITS.rows });
+    const name = titleOf(c, title, x);
+    if (name.length > LIMITS.labelText) throw fail('E_LABEL_TEXT', title || call, { name: call.name, max: LIMITS.labelText });
+    digitsCheck(c, call, digits);
+    call.slot = c.outputs.table.length;
+    c.outputs.table.push({ title: name, color: color ? c.colorOf(call, 'color', color) : null, dynamicColor: Boolean(color && c.typeOf(color) === 'colors') });
+  });
+// A signal for alerts: draws nothing, tells on which candles `when` is true
+// and what `value` (the close by default) was there. Who is told and how
+// often is the host's business — an alert the user sets on the script;
+// `freq` null means the user chooses (another engine may fix it: 'bar',
+// 'close', 'all' — docs/SCRIPT.md, "Alerts")
+def('alert', 'output', [P('when', 'x'), P('text', 'text', true), P('value', 'x', true)], 'void',
+  (rt, [c, , value], call) => {
+    spend(rt, rt.n * 2);
+    const at = [];
+    const values = [];
+    const v = value === undefined ? rt.price.close : value;
+    for (let i = 0; i < rt.n; i++) {
+      if (!truthy(isNum(c) ? c : c[i])) continue;
+      at.push(i);
+      const x = isNum(v) ? v : v[i];
+      values.push(x - x === 0 ? x : null);
+    }
+    rt.alerts[call.slot] = { ...rt.outputs.alerts[call.slot], at, values };
+  },
+  (c, call, [, text]) => {
+    if (c.outputs.alerts.length >= LIMITS.alerts) throw fatal('E_ALERT_MANY', call, { max: LIMITS.alerts });
+    call.slot = c.outputs.alerts.length;
+    c.outputs.alerts.push({ title: '', text: text ? c.textOf(text) : '', freq: null });
   });
 
 // A strategy: its settings and its orders. An order is not calculated like a
@@ -1251,6 +1578,8 @@ export const FUNCTIONS = Object.freeze([...FUNCS.values()].map((f) => Object.fre
 // argument of the right kind, limits kept. Fills node.kind / node.fn /
 // node.args so that the run does no lookups by name except variables.
 const numeric = (ty) => ty === 'num' || ty === 'series';
+// Parts of `outputs`; the first four are always there, the others only when the script has them
+const OUTPUT_KINDS = ['plots', 'hlines', 'markers', 'alerts', 'labels', 'fills', 'backgrounds', 'bars', 'table'];
 const textual = (ty) => ty === 'str' || ty === 'colors';
 // A number written in place: 14, -1, +0.5 (not true/false, not na)
 const literalOf = (node) => {
@@ -1264,13 +1593,15 @@ function analyze(body, errors) {
   const broken = new Set(); // names whose own line has an error
   const c = {
     inputs: [],
-    outputs: { plots: [], hlines: [], markers: [] },
+    outputs: { plots: [], hlines: [], markers: [], alerts: [], labels: [], fills: [], backgrounds: [], bars: [], table: [] },
     meta: { overlay: false, title: '' },
     once: new Set(),
+    barsAt: null, // the first barcolor() call
     hint: '',
     strategy: null, // the strategy() call
     orders: [], // long(), short() and exit() calls
     stateUse: null, // the first use of a state series
+    requires: [], // other symbols and intervals of other(): { symbol, interval }, null — the chart's
     numberOf: (node) => literalOf(node),
     textOf: (node) => node.info.text,
     typeOf: (node) => node.info.ty,
@@ -1314,6 +1645,8 @@ function analyze(body, errors) {
         const known = scope.get(node.name);
         if (known) {
           node.kind = 'var';
+          // The formula behind the name: other() calculates it over other bars
+          node.src = known.expr;
           // A name whose value depends on the position has a store of its own, by the statement that set it
           if (known.def !== undefined) node.def = known.def;
           return known;
@@ -1444,7 +1777,7 @@ function analyze(body, errors) {
         const late = info.late || 0;
         st.phase = late === 0 ? 0 : late === 1 && numeric(info.ty) ? 2 : 3;
         if (late) st.def = k;
-        scope.set(st.name, late ? { ...info, def: k } : info);
+        scope.set(st.name, late ? { ...info, def: k, expr: st.value } : { ...info, expr: st.value });
         broken.delete(st.name);
       } else {
         const info = check(st.value);
@@ -1470,10 +1803,12 @@ function analyze(body, errors) {
     const lone = c.strategy ? null : before(c.orders[0], c.stateUse);
     if (lone) errors.push(fail('E_STRATEGY_ONLY', lone, { name: lone.name }));
     else if (c.strategy && !c.orders.length) errors.push(fail('E_NO_ORDERS', c.strategy));
-    else if (!c.strategy && o.plots.length + o.hlines.length + o.markers.length === 0) errors.push(fail('E_NO_OUTPUT', { line: 1, col: 1 }));
+    else if (!c.strategy && OUTPUT_KINDS.every((k) => o[k].length === 0)) errors.push(fail('E_NO_OUTPUT', { line: 1, col: 1 }));
   }
   // A strategy trades the price: its lines go over the candles unless the script says overlay(false)
   if (c.strategy && !c.once.has('overlay')) c.meta.overlay = true;
+  // The candles are on the price chart: a script in a pane of its own cannot color them
+  if (!errors.length && c.barsAt && !c.meta.overlay) errors.push(fail('E_LABEL_OVERLAY', c.barsAt, { name: c.barsAt.name }));
   c.strategy = Boolean(c.strategy);
   return c;
 }
@@ -1563,6 +1898,8 @@ function evaluate(node, rt) {
       return NaN;
     case 'id':
       rt.at = node;
+      // Inside other(): a name is its formula over the other bars
+      if (rt.inline !== null && node.kind === 'var') return rt.inline(node);
       return node.kind === 'var' ? (node.def === undefined ? rt.vars.get(node.name) : rt.slots[node.def]) : series(rt, node.name);
     case 'un': {
       const a = evaluate(node.a, rt);
@@ -1594,6 +1931,9 @@ function evaluate(node, rt) {
     }
     case 'call': {
       const list = node.args;
+      rt.at = node;
+      // other() calculates its formula itself, over other bars
+      if (node.fn.lazy) return node.fn.run(rt, list, node);
       const vals = new Array(list.length);
       for (let i = 0; i < list.length; i++) vals[i] = list[i] ? evaluate(list[i], rt) : undefined;
       rt.at = node;
@@ -1966,11 +2306,24 @@ function runScript(body, plan, bars, given, options) {
     plots: [],
     hlines: [],
     markers: [],
+    alerts: [],
+    labels: [],
+    fills: [],
+    backgrounds: [],
+    table: [],
+    barColors: null,
     // A strategy only: values ready before the simulation, names that follow the state, history for x[n], settings
     pre: plan.strategy ? new Map() : null,
     slots: [],
     past: null,
     strategy: null,
+    // other(): the chart, the bars of other symbols and intervals by request key, their runtimes by request
+    bars: list,
+    chart: { symbol: okSymbol(options?.symbol) ? options.symbol : null, interval: canonTf(options?.interval) },
+    data: options?.data ?? null,
+    requires: plan.requires,
+    feeds: new Map(),
+    inline: null,
   };
   if (rt.n > LIMITS.bars) throw fail('E_BARS', rt.at, { max: LIMITS.bars });
   readBars(rt, list);
@@ -1979,7 +2332,7 @@ function runScript(body, plan, bars, given, options) {
       const v = evaluate(st.value, rt);
       if (st.t === 'assign') rt.vars.set(st.name, v);
     }
-    return { ok: true, errors: [], inputs: rt.inputs, plots: rt.plots, hlines: rt.hlines, markers: rt.markers, ops: rt.ops };
+    return result(rt);
   }
   // A strategy runs in three passes: everything that does not depend on the
   // position — for all candles at once; then the simulation, candle by
@@ -2003,7 +2356,27 @@ function runScript(body, plan, bars, given, options) {
     const v = evaluate(st.value, rt);
     if (st.t === 'assign') rt.slots[st.def] = v;
   }
-  return { ok: true, errors: [], inputs: rt.inputs, plots: rt.plots, hlines: rt.hlines, markers: rt.markers, ops: rt.ops, strategy };
+  return { ...result(rt), strategy };
+}
+// The result of a run: the parts a script without labels, areas, bar colors and
+// a table always had (alerts included), and each of those only when the script has it
+function result(rt) {
+  const out = { ok: true, errors: [], inputs: rt.inputs, plots: rt.plots, hlines: rt.hlines, markers: rt.markers, alerts: rt.alerts, ops: rt.ops };
+  const o = rt.outputs;
+  if (o.labels.length) out.labels = rt.labels;
+  if (o.fills.length) out.fills = rt.fills;
+  if (o.backgrounds.length) out.backgrounds = rt.backgrounds;
+  if (o.bars.length) out.barColors = rt.barColors || new Array(rt.n).fill(null);
+  // table() rows: a table of two columns in the top right corner, the value of the last candle
+  if (o.table.length) {
+    const cells = [];
+    rt.table.forEach((r, row) => {
+      cells.push({ row, col: 0, text: r.title, muted: true });
+      cells.push({ row, col: 1, text: '', value: r.value, digits: r.digits, color: r.color, align: 'right' });
+    });
+    out.objects = { tables: [{ position: 'top-right', cells }] };
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- public API
@@ -2011,18 +2384,21 @@ function runScript(body, plan, bars, given, options) {
 //   ok, errors: [{ line, col, code, message, args }],
 //   inputs:  [{ id, title, default, min, max, step, integer }],
 //   meta:    { overlay, title },
-//   outputs: { plots: [{ type, title, color, dynamicColor, width?, style? }], hlines: [...], markers: [...] },
+//   outputs: { plots: [{ type, title, color, dynamicColor, width?, style? }], hlines: [...], markers: [...], alerts: [...] },
 //   run(bars, inputValues?, options?) → {
 //     ok, errors, inputs: number[], ops,
 //     plots:   [{ type: 'line' | 'hist', title, color, width?, style?, values: (number | null)[], colors?: (string | null)[] }],
 //     hlines:  [{ value, title, color, width, style }],
 //     markers: [{ shape: 'up' | 'down', position: 'below' | 'above', title, color, at: number[] }],
+//     alerts:  [{ title, text, freq, at: number[], values: (number | null)[], texts?: string[] }],
 //   }
 // }
 // bars are the library's bar objects { timestamp, open, high, low, close, volume? };
 // inputValues is an array in the order of inputs or an object by input id;
-// options.budget lowers the work limit of one run (LIMITS.ops).
-const emptyRun = (errors) => ({ ok: false, errors, inputs: [], plots: [], hlines: [], markers: [], ops: 0 });
+// options.budget lowers the work limit of one run (LIMITS.ops); options.symbol,
+// options.interval and options.data — the chart and the bars of other()
+// (requires / requests(), script-data.js).
+const emptyRun = (errors) => ({ ok: false, errors, inputs: [], plots: [], hlines: [], markers: [], alerts: [], ops: 0 });
 const internal = () => report(fail('E_INTERNAL', { line: 1, col: 1 }));
 
 export function compile(source) {
@@ -2050,20 +2426,37 @@ export function compile(source) {
       errors: failed,
       inputs: [],
       meta: { overlay: false, title: '' },
-      outputs: { plots: [], hlines: [], markers: [] },
+      outputs: { plots: [], hlines: [], markers: [], alerts: [] },
       strategy: false,
       run: () => emptyRun([report(fail('E_NOT_COMPILED', failed[0]))]),
     };
   }
   const copy = (rows) => rows.map((r) => ({ ...r }));
+  // Only a script that reads other series has requires and requests(): the result of any other script
+  // keeps exactly the fields it had, so a consumer that knows only those (a server check of alerts) is not surprised
+  const data = plan.requires.length ? {
+    // Other symbols and intervals the script reads with other(), as written: null — the chart's own
+    requires: plan.requires.map((r) => ({ symbol: r.symbol, interval: r.interval })),
+    // The same made concrete for a chart { symbol, interval } (script-data.js): what the host loads and
+    // passes as run(bars, values, { symbol, interval, data: { [key]: bars } }). An interval shorter than
+    // the chart's is not asked for: run() refuses it (E_DATA_LOWER)
+    requests(inputValues, chart) {
+      try {
+        return concreteRequests(plan.requires, chart, (r, c) => Boolean(c.interval) && shorterTf(r.interval, c.interval));
+      } catch {
+        return [];
+      }
+    },
+  } : {};
   return {
     ok: true,
     errors: [],
     inputs: copy(plan.inputs),
     meta: { ...plan.meta },
-    outputs: { plots: copy(plan.outputs.plots), hlines: copy(plan.outputs.hlines), markers: copy(plan.outputs.markers) },
+    outputs: Object.fromEntries(OUTPUT_KINDS.filter((k, i) => i < 4 || plan.outputs[k].length).map((k) => [k, copy(plan.outputs[k])])),
     // true — the script is a strategy: run() also returns `strategy` with the simulated trades
     strategy: plan.strategy,
+    ...data,
     run(bars, inputValues, options) {
       try {
         return runScript(body, plan, bars, inputValues, options);

@@ -16,7 +16,7 @@
 import { EXTRA_INDICATORS, avpCalc, heikinAshi, periodOf, volumeCalc } from './calc.js';
 
 /** Bounds of a rule: what a normalizer keeps and a checker works with. */
-export const RULE_LIMITS = { bars: 700, params: 16, name: 16, note: 120 };
+export const RULE_LIMITS = { bars: 700, params: 16, name: 16, note: 120, title: 40, text: 80, signals: 16 };
 /** What may happen: a line is crossed (up, down, any side) or a range is entered or left. */
 export const CROSS_OPS = ['up', 'down', 'any'];
 export const BAND_OPS = ['enter', 'exit', 'exitUp', 'exitDown'];
@@ -782,6 +782,10 @@ export function indicatorRows(name, params, bars) {
 // ---------------------------------------------------------------- the rule
 const IND_NAME = /^[A-Z][A-Z0-9_]{0,15}$/;
 const LINE_KEY = /^[A-Za-z][A-Za-z0-9_]{0,23}$/;
+// A line of a user's script: plot k (p<k>) or hline k (h<k>), the keys of the script's rows
+const SCRIPT_LINE = /^[ph]\d{1,2}$/;
+// A title or a text written by the user: one line, control characters dropped
+const oneLine = (v, max) => (typeof v === 'string' ? v.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max).trim() : '');
 function cleanOperand(raw, allowed) {
   if (!raw || typeof raw !== 'object') return null;
   if (raw.k === 'num' && allowed.includes('num')) {
@@ -797,9 +801,20 @@ function cleanOperand(raw, allowed) {
     if (!indicatorLines(raw.n, p).some(([k]) => k === raw.l)) return null;
     return { k: 'ind', n: raw.n, p, l: raw.l };
   }
+  // A line of the alert's own script: the script itself travels with the alert, here — only
+  // which of its lines and the line's title for the texts
+  if (raw.k === 'fcs' && allowed.includes('fcs')) {
+    const l = String(raw.l || '');
+    return SCRIPT_LINE.test(l) ? { k: 'fcs', l, t: oneLine(raw.t, RULE_LIMITS.title) } : null;
+  }
   return null;
 }
 const sameOperand = (a, b) => a.k === b.k && a.n === b.n && a.l === b.l && a.v === b.v && JSON.stringify(a.p || []) === JSON.stringify(b.p || []);
+/**
+ * Whether a rule needs a user's script to be counted: a line of the script
+ * (an operand { k: 'fcs' }) or a signal of the script (t: 'sig').
+ */
+export const scripted = (rule) => Boolean(rule) && (rule.t === 'sig' || rule.a?.k === 'fcs' || rule.b?.k === 'fcs');
 
 /**
  * A rule from whatever the storage, the network or a form gave — or null.
@@ -811,8 +826,15 @@ const sameOperand = (a, b) => a.k === b.k && a.n === b.n && a.l === b.l && a.v =
  *       line; or the price (`a`) against a line of an indicator (`b`)
  *   { t: 'ind', op: 'enter' | 'exit', a, lo, hi, ha? }
  *       line `a` enters or leaves the range from `lo` to `hi`
+ *   { t: 'sig', i, m, s, ha? }
+ *       signal number `i` of the alert's script (its alert() calls, in order)
+ *       came true: `m` — the text of the signal, `s` — the title of the script
  * An operand is { k: 'ind', n, p, l } (indicator, its parameters, the key of
- * the line), { k: 'num', v } or { k: 'price' }. `ha` — count on Heikin Ashi bars.
+ * the line), { k: 'num', v }, { k: 'price' } or { k: 'fcs', l, t } — line `l`
+ * (p<k> — plot k, h<k> — hline k) of the alert's own script, `t` its title; a
+ * rule with a line of a script carries the title of the script in `s`. The
+ * script is not part of the rule: the host keeps it with the alert and gives
+ * its rows to the check (`script` of evaluate()). `ha` — count on Heikin Ashi bars.
  */
 export function cleanRule(raw) {
   if (!raw || typeof raw !== 'object') return null;
@@ -833,21 +855,29 @@ export function cleanRule(raw) {
     if (raw.log) rule.log = 1;
     return rule;
   }
+  if (raw.t === 'sig') {
+    const i = raw.i;
+    if (!Number.isInteger(i) || i < 0 || i >= RULE_LIMITS.signals) return null;
+    const rule = { t: 'sig', i, m: oneLine(raw.m, RULE_LIMITS.text), s: oneLine(raw.s, RULE_LIMITS.title) };
+    if (raw.ha) rule.ha = 1;
+    return rule;
+  }
   if (raw.t === 'ind') {
-    const a = cleanOperand(raw.a, ['ind', 'price']);
+    const a = cleanOperand(raw.a, ['ind', 'price', 'fcs']);
     if (!a) return null;
     let rule = null;
     if (CROSS_OPS.includes(raw.op)) {
       // The price on the left stands against a line of an indicator only: the price against a number is a price alert
-      const b = cleanOperand(raw.b, a.k === 'price' ? ['ind'] : ['num', 'price', 'ind']);
+      const b = cleanOperand(raw.b, a.k === 'price' ? ['ind', 'fcs'] : ['num', 'price', 'ind', 'fcs']);
       if (!b || sameOperand(a, b)) return null;
       rule = { t: 'ind', op: raw.op, a, b };
-    } else if (a.k === 'ind' && (raw.op === 'enter' || raw.op === 'exit')) {
+    } else if (a.k !== 'price' && (raw.op === 'enter' || raw.op === 'exit')) {
       const lo = num(raw.lo);
       const hi = num(raw.hi);
       if (lo === null || hi === null || !(lo < hi) || Math.abs(lo) > 1e15 || Math.abs(hi) > 1e15) return null;
       rule = { t: 'ind', op: raw.op, a, lo, hi };
     }
+    if (rule && scripted(rule)) rule.s = oneLine(raw.s, RULE_LIMITS.title);
     if (rule && raw.ha) rule.ha = 1;
     return rule;
   }
@@ -860,10 +890,16 @@ export const sameRule = (a, b) => JSON.stringify(cleanRule(a)) === JSON.stringif
 // What the rule compares, bar by bar: x against y (a cross) or x against
 // [lo, hi] (a range). null — no value on that bar (an indicator that has not
 // gathered its period yet, a drawing that has not started). `memo` (a Map)
-// keeps the rows of an indicator between the rules of one series.
-function operandValues(o, bars, memo) {
+// keeps the rows of an indicator between the rules of one series. `script`
+// (bars) → { rows, signals } | null — the rows of the alert's own script on
+// these bars (scriptRows in script-alerts.js), for the operands { k: 'fcs' }.
+function operandValues(o, bars, memo, script) {
   if (o.k === 'num') return bars.map(() => o.v);
   if (o.k === 'price') return bars.map((b) => b.close);
+  if (o.k === 'fcs') {
+    const got = typeof script === 'function' ? script(bars) : null;
+    return got?.rows ? bars.map((_, i) => num(got.rows[i]?.[o.l])) : null;
+  }
   const key = `${o.n}|${o.p.join(',')}`;
   let rows = memo?.get(key);
   if (!rows) {
@@ -872,7 +908,7 @@ function operandValues(o, bars, memo) {
   }
   return rows ? rows.map((r) => num(r?.[o.l])) : null;
 }
-export function ruleSeries(rule, bars, tf, memo = null) {
+export function ruleSeries(rule, bars, tf, memo = null, script = null) {
   if (rule.t === 'draw') {
     const fig = figureAt(rule.fig, bars, tf, Boolean(rule.log));
     if (!fig) return null;
@@ -892,15 +928,38 @@ export function ruleSeries(rule, bars, tf, memo = null) {
       memo.set('ha:memo', own);
     }
   }
-  const x = operandValues(rule.a, src, own);
+  if (rule.t === 'sig') {
+    // A signal of the script: the bars its alert() call came true on and the value it gave there
+    const sig = typeof script === 'function' ? script(src)?.signals?.[rule.i] : null;
+    if (!sig || !Array.isArray(sig.at)) return null;
+    const n = src.length;
+    const hit = new Uint8Array(n);
+    const x = new Array(n).fill(null);
+    const texts = Array.isArray(sig.texts) ? new Array(n).fill(null) : null;
+    // A signal of the compatible mode may say per hit how eager it is on a bar in progress
+    // ('close' — it waits for the close, 'all' — it may fire on every check) and what it says then
+    const freqs = Array.isArray(sig.freqs) ? new Array(n).fill(null) : null;
+    const early = Array.isArray(sig.early) ? new Array(n).fill(null) : null;
+    sig.at.forEach((k, j) => {
+      if (!(Number.isInteger(k) && k >= 0 && k < n)) return;
+      hit[k] = 1;
+      x[k] = num(sig.values?.[j]);
+      if (texts) texts[k] = typeof sig.texts[j] === 'string' ? sig.texts[j] : null;
+      if (freqs) freqs[k] = ['bar', 'close', 'all'].includes(sig.freqs[j]) ? sig.freqs[j] : null;
+      if (early) early[k] = typeof sig.early[j] === 'string' ? sig.early[j] : null;
+    });
+    return { kind: 'sig', hit, x, texts, freqs, early, from: null, to: null };
+  }
+  const x = operandValues(rule.a, src, own, script);
   if (!x) return null;
   if (rule.op === 'enter' || rule.op === 'exit') return { kind: 'band', x, lo: src.map(() => rule.lo), hi: src.map(() => rule.hi), from: null, to: null };
-  const y = operandValues(rule.b, src, own);
+  const y = operandValues(rule.b, src, own, script);
   return y ? { kind: 'cross', x, y, from: null, to: null } : null;
 }
 
 // Where x stands on bar i: above (1), below (−1), on the line or inside the range (0), unknown (null)
 function sideAt(s, i) {
+  if (s.kind === 'sig') return s.hit[i] ? 1 : 0;
   const x = s.x[i];
   if (x === null || x === undefined) return null;
   if (s.kind === 'cross') {
@@ -916,6 +975,8 @@ function sideAt(s, i) {
 // A range is entered from outside and left from inside — between two bars
 // that both have a value.
 function happened(s, i) {
+  // A signal is not a cross: it is there on every bar its condition is true on
+  if (s.kind === 'sig') return s.hit[i] ? 'sig' : null;
   const cur = sideAt(s, i);
   if (cur === null) return null;
   if (s.kind === 'cross') {
@@ -933,27 +994,32 @@ function happened(s, i) {
   if (prev === 0 && cur !== 0) return cur > 0 ? 'exitUp' : 'exitDown';
   return null;
 }
-const wanted = (op, what) => what !== null && (op === what || op === 'any' || (op === 'exit' && (what === 'exitUp' || what === 'exitDown')));
+const wanted = (op, what) => what !== null && (op === what || (op === 'any' && what !== 'sig') || (op === 'exit' && (what === 'exitUp' || what === 'exitDown')));
+const opOf = (rule) => (rule.t === 'sig' ? 'sig' : rule.op);
 
 /**
  * Has the rule of an alert come true on the bars it has not seen yet.
- *   alert  { rule, intra?, seen?, lastAt? } — `seen` is the time of the last
- *          complete bar already checked, `lastAt` — of the bar it last fired on
+ *   alert  { rule, intra?, repeat?, seen?, lastAt? } — `seen` is the time of the last
+ *          complete bar already checked, `lastAt` — of the bar it last fired on;
+ *          `repeat` — with `intra`, the bar in progress may fire on every check,
+ *          not once per bar (a script's signal that asks for it)
  *   bars   the series of the alert's interval, oldest first; the close of the
  *          last bar is the current price while that bar is not complete
  *   closed how many bars are complete (closedCount)
  * Returns { ok, seen, lastAt, fire, ended }:
  *   fire  — null, or { at, what, x, y | lo, hi, intra } for the latest bar the
- *           rule came true on: `what` is 'up' | 'down' | 'enter' | 'exitUp' | 'exitDown'
+ *           rule came true on: `what` is 'up' | 'down' | 'enter' | 'exitUp' | 'exitDown';
+ *           a signal of a script — { at, what: 'sig', x, text?, intra }
  *   seen, lastAt — what to remember for the next check
  *   ended — the drawing is over: it can never come true any more
  *   ok: false — the rule cannot be counted on this series (an unknown indicator, a broken drawing)
  * By default only complete bars count. With `intra` the bar still in progress
  * counts too, once per bar. The first check of a new alert fires nothing: it
- * marks where the alert begins.
+ * marks where the alert begins. `script` — the rows of the alert's own script
+ * (ruleSeries), for a rule that needs one.
  */
-export function evaluate(alert, bars, { tf, closed = closedCount(bars, tf), memo = null } = {}) {
-  const s = ruleSeries(alert.rule, bars, tf, memo);
+export function evaluate(alert, bars, { tf, closed = closedCount(bars, tf), memo = null, script = null } = {}) {
+  const s = ruleSeries(alert.rule, bars, tf, memo, script);
   if (!s) return { ok: false, seen: alert.seen ?? null, lastAt: alert.lastAt ?? null, fire: null, ended: false };
   const n = bars.length;
   const done = Math.max(0, Math.min(closed, n));
@@ -961,14 +1027,23 @@ export function evaluate(alert, bars, { tf, closed = closedCount(bars, tf), memo
   const ended = s.to !== null && n - 1 > s.to;
   const eventAt = (i, intra) => {
     const what = happened(s, i);
-    if (!wanted(alert.rule.op, what)) return null;
+    if (!wanted(opOf(alert.rule), what)) return null;
+    if (s.kind === 'sig') {
+      // On a bar in progress a hit that waits for the close does not count yet, and the text is that of
+      // the calls that do not wait
+      if (intra && s.freqs?.[i] === 'close') return null;
+      const text = intra && s.early ? s.early[i] : s.texts?.[i];
+      return { at: bars[i].timestamp, what, x: s.x[i], ...(text ? { text } : {}), intra };
+    }
     return s.kind === 'cross' ? { at: bars[i].timestamp, what, x: s.x[i], y: s.y[i], intra } : { at: bars[i].timestamp, what, x: s.x[i], lo: s.lo[i], hi: s.hi[i], intra };
   };
   const newest = done ? bars[done - 1].timestamp : null;
   // A new alert: nothing behind it counts
   if (alert.seen === null || alert.seen === undefined) return { ok: true, seen: newest ?? 0, lastAt, fire: null, ended };
   let fire = null;
-  if (alert.intra && done < n && (lastAt === null || bars[n - 1].timestamp > lastAt)) fire = eventAt(n - 1, true);
+  // A hit that says its own frequency repeats on one bar only when it says so ('all')
+  const again = alert.repeat && (!s.freqs || s.freqs[n - 1] === 'all');
+  if (alert.intra && done < n && (lastAt === null || bars[n - 1].timestamp > lastAt || (again && bars[n - 1].timestamp === lastAt))) fire = eventAt(n - 1, true);
   for (let i = done - 1; !fire && i >= 0 && bars[i].timestamp > alert.seen; i--) {
     if (lastAt !== null && bars[i].timestamp <= lastAt) break;
     fire = eventAt(i, false);
@@ -980,13 +1055,13 @@ export function evaluate(alert, bars, { tf, closed = closedCount(bars, tf), memo
  * Where the rule came true on the complete bars of a series — "what would
  * this alert have done on the history": [{ at, what }], oldest first.
  */
-export function occurrences(rule, bars, tf, closed = closedCount(bars, tf), memo = null) {
-  const s = ruleSeries(rule, bars, tf, memo);
+export function occurrences(rule, bars, tf, closed = closedCount(bars, tf), memo = null, script = null) {
+  const s = ruleSeries(rule, bars, tf, memo, script);
   const out = [];
   if (!s) return out;
-  for (let i = 1; i < Math.min(closed, bars.length); i++) {
+  for (let i = s.kind === 'sig' ? 0 : 1; i < Math.min(closed, bars.length); i++) {
     const what = happened(s, i);
-    if (wanted(rule.op, what)) out.push({ at: bars[i].timestamp, what });
+    if (wanted(opOf(rule), what)) out.push({ at: bars[i].timestamp, what });
   }
   return out;
 }
@@ -996,10 +1071,11 @@ export function occurrences(rule, bars, tf, closed = closedCount(bars, tf), memo
  * text of a list: { x, y } or { x, lo, hi } on the last bar, null when the
  * rule has no value there.
  */
-export function watched(rule, bars, tf, memo = null) {
-  const s = ruleSeries(rule, bars, tf, memo);
+export function watched(rule, bars, tf, memo = null, script = null) {
+  const s = ruleSeries(rule, bars, tf, memo, script);
   const i = bars.length - 1;
   if (!s || i < 0 || sideAt(s, i) === null) return null;
+  if (s.kind === 'sig') return { on: Boolean(s.hit[i]), x: s.x[i] };
   return s.kind === 'cross' ? { x: s.x[i], y: s.y[i] } : { x: s.x[i], lo: s.lo[i], hi: s.hi[i] };
 }
 
@@ -1009,6 +1085,8 @@ export function watched(rule, bars, tf, memo = null) {
  * An indicator with a line per parameter is named by that parameter.
  */
 export function operandLabel(o) {
+  // A line of a script: its own title, or its number ("plot 2" — p1) when it has none
+  if (o?.k === 'fcs') return o.t || `#${Number(o.l.slice(1)) + 1}`;
   if (!o || o.k !== 'ind') return '';
   const p = indicatorParams(o.n, o.p);
   const lines = indicatorLines(o.n, p);

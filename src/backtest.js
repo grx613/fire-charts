@@ -17,7 +17,8 @@
 import { compile } from './script.js';
 
 /** Why a position was closed: the values of `trade.reason`. */
-export const EXIT_REASONS = Object.freeze(['signal', 'stop', 'target', 'trail', 'reverse', 'liquidation']);
+// (a Pine Script strategy adds 'margin' — a margin call — and 'risk' — a strategy.risk.* rule stopped the trading)
+export const EXIT_REASONS = Object.freeze(['signal', 'stop', 'target', 'trail', 'reverse', 'liquidation', 'margin', 'risk']);
 
 const num = (v) => (typeof v === 'number' && v - v === 0 ? v : null);
 
@@ -182,7 +183,8 @@ export function backtest(script, bars, inputValues, options) {
     skipped: s.skipped,
     halted: s.halted,
     stats: measure(s),
-    hold: buyAndHold(list, s.config),
+    // A strategy that counts its own costs (Pine Script: slippage in ticks, commission per contract or per order) says what holding gives
+    hold: s.hold !== undefined ? s.hold : buyAndHold(list, s.config),
     output: out,
   };
 }

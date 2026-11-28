@@ -28,9 +28,15 @@ the orders `long()`, `short()`, `exit()`, and the script is tested on past candl
 trades, the equity curve and a report, right under the chart. See
 [Strategies](#strategies).
 
+**Other symbols and intervals.** `other(close, "SPY")` is the close of another symbol on
+the candles of this chart, `other(sma(close, 20), interval = "1d")` — the 20-day average
+on an hourly chart: relative strength, correlation, a filter by the market, levels of a
+longer interval. See [Other symbols and intervals](#other-symbols-and-intervals).
+
 The language is deliberately small: formulas over candle series, no loops, no
 user-defined functions, no objects. Every script finishes, and a script cannot reach
-anything except the candles it was given.
+anything except the candles it was given — those of its chart and those of the other
+symbols the host loaded for it.
 
 ## Syntax
 
@@ -178,10 +184,16 @@ as a length.
 
 | Function | |
 |---|---|
-| `plot(series, title?, color?, width?, style?)` | A line. `width` is 1–8, `style` is `"solid"`, `"dashed"` or `"dotted"` |
+| `plot(series, title?, color?, width?, style?, join?)` | A line. `width` is 1–8, `style` is `"solid"`, `"dashed"` or `"dotted"`. A line breaks where the series has no value; `join = true` carries it on over those candles |
 | `hist(series, title?, color?)` | Columns from zero |
 | `hline(value, title?, color?, width?, style?)` | A horizontal level; `value` is a single number, the default style is `"dashed"` |
-| `marker(condition, shape?, title?, color?)` | A mark on every candle where `condition` is true: `"up"` (default) is an arrow under the candle, `"down"` — above it |
+| `marker(condition, shape?, title?, color?, position?)` | A mark on every candle where `condition` is true. `shape`: `"up"` (default) — an arrow under the candle, `"down"` — above it; `"circle"`, `"square"`, `"diamond"`, `"cross"`, `"xcross"`, `"flag"` — above it. `position` (`"above"` or `"below"`) puts any shape on the other side |
+| `label(when, text, value?, y?, position?, shape?, color?, textcolor?, size?, digits?)` | A text on every candle where `when` is true, see [Labels](#labels) |
+| `fill(a, b, color?, opacity?, when?)` | The area between two lines (or a line and a level), see [Areas and candle colors](#areas-and-candle-colors) |
+| `background(when, color?, opacity?)` | The column of every candle where `when` is true, through the whole pane |
+| `barcolor(color, when?)` | Paints the candles themselves (a script over the price only) |
+| `table(x, title?, color?, digits?)` | A row "title — value of the last candle" in a small table in the top right corner of the pane, see [The table](#the-table) |
+| `alert(when, text?, value?)` | A signal for alerts: true on every candle where `when` is true. Draws nothing; an alert set on the script tells you, with `text`, where `{value}` becomes `value` on that candle (the close by default). See [Alerts](#alerts) |
 
 - A plot without a title is named after the variable: `plot(signal)` is titled `signal`.
 - A color is `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"` or one of the names: `red`, `green`,
@@ -191,6 +203,124 @@ as a length.
   `hist(delta, color = delta > 0 ? "green" : "red")`.
 - Titles, widths, styles and shapes are written in place (they are known before the
   calculation); a title or a color may also come from a name: `up = "#26a69a"`.
+
+### Labels
+
+```
+label(crossover(r, 70), "RSI {}", r, digits = 0)
+label(move >= 3, "{+}%", move, color = "green", shape = "box")
+label(cond, close > open ? "Up" : "Down", position = "below")
+```
+
+- **Where.** Above the candle (`position = "above"`, the default) or under it
+  (`"below"`); with `y` — at that value instead of the candle: `label(cond, "Top", y = high)`.
+  In a pane of its own (no candles there) a label without `y` stands at the top or the
+  bottom edge. Several labels and marks of one candle stack away from it.
+- **The value.** `"{}"` in the text (or `"{value}"`, as in `alert()`) is replaced by `value`, `"{+}"` — by the value with
+  its sign (`+3.4%`, `−1.2%`); a value with no place in the text goes after it
+  (`label(cond, "RSI", r)` → `RSI 72.4`). `digits` (0–10) is the number of decimals; by
+  default as many as the size of the value needs, without trailing zeros, and a value of
+  a million and more is shortened (`1.2M`). Numbers are written the way the chart's
+  language writes them (`72,4` in Russian, French and Spanish). A text that asks for a
+  value without a `value` is an error (`E_LABEL_VALUE`).
+- **The text** is up to 40 characters, written in place or taken from a name; it may
+  differ from candle to candle: `close > open ? "Up" : "Down"`. It is drawn on the
+  chart's canvas as plain text: `"<b>"` is shown as those three characters.
+- **The look.** `shape`: `"callout"` — a plate with a pointer to the candle (default),
+  `"box"` — a plate, `"text"` — the bare text. `color` is the color of the plate (it may
+  depend on the candle; by default red-ish above a candle and green-ish under it, from
+  the chart's theme), `textcolor` — of the text (by default white or dark, whichever
+  reads better on the plate), `size` — `"small"`, `"normal"` (default) or `"large"`.
+- **How many are drawn.** A label is computed for every candle where the condition is
+  true, but the chart draws the newest ones first: at most 200 labels with a text on the
+  screen per indicator; a label that would cover one already drawn, and every one past
+  the 200, becomes a small dot of its color (up to 2,000) — zoom in to read them.
+
+### Areas and candle colors
+
+```
+fill(fast, slow)                                       // up-colored where fast is above slow, down-colored below
+fill(fast, slow, color = fast > slow ? "green" : "red", opacity = 20)
+fill(r, 70, color = "red", when = r > 70)              // only where RSI is above 70
+background(close > sma(close, 50), "green", 8)
+barcolor(close > open ? "teal" : "orange", volume > 2 * sma(volume, 20))
+```
+
+- `fill(a, b)` colors the area between two series (or a series and a number). Without
+  a color it takes the theme's up color where `a` is above `b` and the down color where
+  it is below, and the edge between the two is the crossing of the lines. `color` may
+  depend on the candle; `when` limits the area to the candles where it is true.
+- `background(when)` colors the column of the candle through the whole pane; neighbouring
+  columns of one color merge. Without a color it takes the theme's accent.
+- `opacity` is a percent, 1–100, written in place; by default 20 for `fill()` and 12 for
+  `background()`. A color with its own transparency (`"#26a69a40"`) keeps it unless
+  `opacity` is given — then the two multiply.
+- Areas are drawn behind the candles and the lines.
+- `barcolor(color, when?)` paints the candles of the chart on the candles where `when`
+  is true (every candle without `when`). The candles are on the price chart, so a script
+  with `barcolor()` must say `overlay(true)` (`E_LABEL_OVERLAY` otherwise); a later
+  `barcolor()` paints over an earlier one. Chart kinds without candles (line, area and
+  the like) are not painted.
+
+### The table
+
+```
+table(rsi(close, 14), "RSI", digits = 1)
+table(roc(close, 1), "Day, %", color = close > close[1] ? "green" : "red", digits = 2)
+```
+
+Every `table()` adds a row to a small table in the top right corner of the script's
+pane: the title (by default the name of the series) and the value of the last candle —
+during [bar replay](API.md#bar-replay), of the last candle shown. `color` is the color of
+the value (of the last candle, if it depends on the candle), `digits` — as in `label()`.
+Tables of several scripts in one corner stack one under another.
+
+### Small charts and phones
+
+What a script draws gets smaller with the chart. On the small charts of big layouts
+(a price pane narrower than 420 px or lower than 150 px on a computer) and on any chart
+narrower than 240 px or lower than 100 px, labels become dots, marks and levels lose
+their titles, tables are not drawn and areas are a third paler: the candles stay
+readable. On a phone (a screen up to 640 px wide) the texts stay, a size smaller.
+
+## Alerts
+
+A script can tell when something worth an alert happens — `alert(when, text, value)`:
+
+```fcs
+overlay(true)
+title("MA cross alerts")
+fast = ema(close, input(9, "Fast", 1, 500))
+slow = ema(close, input(21, "Slow", 1, 500))
+plot(fast, "Fast", "green")
+plot(slow, "Slow", "red", 2)
+alert(crossover(fast, slow), "Fast EMA crossed above the slow one at {value}")
+alert(crossunder(fast, slow), "Fast EMA crossed below the slow one at {value}")
+```
+
+- `when` is a condition: the signal is there on **every** candle where it is true. For
+  a single moment write the moment itself — `crossover(a, b)`, `close > upper and
+  close[1] <= upper[1]` — not a state like `close > upper`.
+- `text` is a text in quotes (up to 80 characters); `{value}` in it becomes the number
+  `value` gave on that candle — the close when `value` is left out:
+  `alert(rsi(close, 14) > 70, "RSI is {value}", value = rsi(close, 14))`.
+- `alert()` draws nothing and needs nothing else to be drawn: a script of alerts only is
+  a valid script.
+- The signals are set as alerts from the chart: the bell in the legend of the
+  indicator, or the alerts window → "Alert on an indicator" → the script → "Signal: …".
+  Once or every time, at the close of the candle or within it — as for any other alert.
+  A line of the script (`plot`, `hline`) can be watched too: crossing a number, the
+  price, another line of the same script, entering or leaving a range.
+- **Where it is checked.** An alert on a script is checked by the host of the terminal
+  (on the site — its server, while the page is closed) on the same candles a freshly
+  opened chart gets. The alert keeps a copy of the script — its text and the values of
+  its inputs at the moment it was set: editing the script later does not change the
+  alert, and the alerts window offers to update it. The host counts the copy with a
+  work budget twenty times smaller than the editor's (`SCRIPT_ALERT_LIMITS` in
+  `src/script-alerts.js`): a script that does not fit is refused, and one that keeps
+  failing is paused with the reason.
+- In a strategy `alert()` works the same way, and `when` may follow the state of the
+  position: `alert(position_size > 0 and position_size[1] == 0, "Entered at {value}")`.
 
 ## Settings
 
@@ -207,6 +337,70 @@ fractional one. Values outside `min`…`max` are moved to the nearest bound.
 ```
 len  = input(20, "Length", 2, 500)
 mult = input(2.0, "Deviation", min = 0.5, max = 10, step = 0.5)
+```
+
+## Other symbols and intervals
+
+| Function | |
+|---|---|
+| `other(x, symbol?, interval?)` | The formula `x` calculated over the candles of another symbol and/or another interval, and put on the candles of this chart |
+
+```
+spy = other(close, "SPY")                          // another symbol, the chart's interval
+day = other(sma(close, 20), interval = "1d")       // this symbol, daily candles
+week_high = other(high, "SPY", "1w")               // both
+```
+
+- `symbol` is written the way the datafeed of the terminal names it (`"SPY"`,
+  `"NASDAQ:AAPL"`, `"BTCUSDT"` — whatever the symbol search of the chart gives); `""` or
+  no `symbol` — the chart's own. `interval` is an interval id — `1min`, `5min`, `15min`,
+  `30min`, `1h`, `4h`, `1d`, `1w`, `1mo` or a custom one like `45min`, `3h`, `2d`, `3mo`;
+  `""` or no `interval` — the chart's. At least one of the two must be given.
+- Both are texts in quotes, or names given a text in quotes: they must be known before
+  the calculation, because the terminal loads those candles first. One script reads at
+  most 8 different pairs of a symbol and an interval.
+- `x` is any formula: built-in series, functions, `input()`, names. A name stands for its
+  formula there — with `fast = ema(close, 12)`, `other(fast, "SPY")` is the EMA of SPY,
+  not the chart's EMA moved to SPY's candles. `x` cannot contain another `other()` and,
+  in a strategy, the [state of the position](#the-state-of-the-position).
+- While the candles are on the way, the indicator waits — its legend says "loading
+  data…" — and draws nothing rather than a line without them. A symbol the datafeed
+  does not know, an interval it has no candles of, a failed request — an error in the
+  legend and in the editor (`E_DATA_MISSING`, `E_DATA_NO_INTERVAL`, `E_DATA_FAILED`).
+
+### Which candle goes where: nothing from the future
+
+On every candle of the chart `other()` gives the value of the **latest candle of the
+other series that is complete by the end of this candle**:
+
+- **A longer interval** — the last finished one. On an hourly chart
+  `other(close, interval = "1d")` is yesterday's close all day long, and today's close
+  appears on the first candle after the day is over: the daily candle is finished only
+  then. The value does not change after the fact, and a strategy cannot trade today on
+  today's daily close. There is no mode that shows the candle being built.
+- **The same interval** — the candle of the same period: a daily chart of one market
+  with the daily candles of another one match by date.
+- **A shorter interval** is not allowed (`E_DATA_LOWER`): many of its candles fall into
+  one candle of the chart, and the history of short intervals is usually days long.
+- **Another schedule.** A market that is closed keeps its last value: on a holiday of
+  one exchange, on the weekend of a cryptocurrency chart, in a gap in the data. Before
+  the first candle of the other series — `na`.
+- **Times.** A candle's end is the end of its period: an hour after an hourly candle
+  opens, midnight UTC after a daily one, Monday after a weekly one; a custom N-day
+  candle ends when the next one opens. Daily candles of all markets are dated by their
+  day in UTC, so the daily candles of two exchanges of the same date are matched even
+  when one of them closes a few hours later.
+- **Bar replay.** The chart and every other series end at the replay moment: only
+  candles complete by then are given to the script.
+
+```
+title("Correlation with SPY")
+len = input(50, "Candles", 5, 500)
+a = roc(close, 1)
+b = roc(other(close, "SPY"), 1)
+cov = sma(a * b, len) - sma(a, len) * sma(b, len)
+plot(cov / (stdev(a, len) * stdev(b, len)), "Correlation", "teal")
+hline(0)
 ```
 
 ## Examples
@@ -277,6 +471,76 @@ plot(upper, "Upper", "teal")
 plot(lower, "Lower", "teal")
 marker(close > upper and busy, "up", "Breakout")
 marker(close < lower and busy, "down", "Breakdown")
+```
+
+### Labels on RSI extremes
+
+```fcs
+overlay(true)
+title("RSI labels")
+len = input(14, "Length", 2, 200)
+top = input(70, "Overbought", 50, 100)
+bottom = input(30, "Oversold", 0, 50)
+r = rsi(close, len)
+label(crossover(r, top), "RSI {}", r, color = "red", digits = 0)
+label(crossunder(r, bottom), "RSI {}", r, position = "below", color = "green", digits = 0)
+table(r, "RSI", color = r > top ? "red" : r < bottom ? "green" : "gray", digits = 1)
+```
+
+### A cloud between moving averages
+
+```fcs
+overlay(true)
+title("MA cloud")
+fast = ema(close, input(20, "Fast", 1, 500))
+slow = ema(close, input(50, "Slow", 1, 500))
+plot(fast, "Fast", "green")
+plot(slow, "Slow", "red")
+fill(fast, slow, color = fast > slow ? "green" : "red", opacity = 20)
+```
+
+### Trend background and big moves
+
+```fcs
+overlay(true)
+title("Trend background")
+trend = sma(close, input(50, "Trend", 2, 500))
+big = input(3.0, "Big move, %", 0.5, 50)
+move = roc(close, 1)
+plot(trend, "Trend", "gray")
+background(close > trend, "green", 8)
+background(close < trend, "red", 8)
+label(move >= big, "{+}%", move, color = "green", digits = 1, shape = "box")
+label(move <= -big, "{+}%", move, position = "below", color = "red", digits = 1, shape = "box")
+```
+
+### Relative strength to an index
+
+How much the symbol is ahead of the index over the last N candles, in percent. In the
+editor the index is the one the terminal suggests; change `"SPY"` to any other symbol.
+
+```fcs
+title("Relative strength")
+len = input(20, "Candles", 1, 500)
+market = other(close, "SPY")
+mine = roc(close, len)
+theirs = roc(market, len)
+hist(mine - theirs, "Ahead of the index, %", color = mine > theirs ? "green" : "red")
+hline(0)
+```
+
+### Daily levels on an intraday chart
+
+The 20-day average and the high and the low of the last finished day, on any interval
+shorter than a day.
+
+```fcs
+overlay(true)
+title("Daily levels")
+len = input(20, "Days", 1, 500)
+plot(other(sma(close, len), interval = "1d"), "Daily average", "orange", 2)
+plot(other(high, interval = "1d"), "High of the last day", "green", style = "dashed")
+plot(other(low, interval = "1d"), "Low of the last day", "red", style = "dashed")
 ```
 
 ## Strategies
@@ -508,7 +772,14 @@ if (!script.ok) {
   //               values: [null, …, 101.5, …],          // one per bar, null = no value
   //               colors: ['#26a69a', …] }],            // only when the color changes per bar
   //   hlines:  [{ value, title, color, width, style }],
-  //   markers: [{ shape: 'up' | 'down', position: 'below' | 'above', title, color, at: [17, 42] }],  // bar indexes
+  //   markers: [{ shape: 'up' | 'down' | …, position: 'below' | 'above', title, color, at: [17, 42] }],  // bar indexes
+  //   alerts:  [{ title, text, freq, at: [17, 42], values: [101.5, 99.2] }],  // signals of alert(): bars and values there
+  //   // only when the script has them:
+  //   labels:      [{ text, texts?, values?, y?, position, shape, size, color, colors?, textColor, digits, at }],
+  //   fills:       [{ a: [...], b: [...], color, colors?, opacity, when? }],
+  //   backgrounds: [{ at, color, colors?, opacity }],
+  //   barColors:   ['#26a69a', null, …],                  // one per bar
+  //   objects:     { tables: [{ position: 'top-right', cells: [...] }] },   // the rows of table()
   // }
 }
 ```
@@ -520,14 +791,71 @@ if (!script.ok) {
   (the `id` is the name the input was assigned to, otherwise `input1`, `input2`, …).
   Missing and non-numeric values fall back to defaults; `out.inputs` are the values
   actually used.
-- `script.outputs` is `{ plots, hlines, markers }` with the same entries as in the
-  result, in the same order, without `values`, `value` and `at` — enough to create the
-  indicator before any data arrives. `color` is `'#hex'` or `null` (pick your own);
-  `dynamicColor: true` means the result will carry `colors`.
+- `script.outputs` is `{ plots, hlines, markers, alerts }` with the same entries as in
+  the result, in the same order, without `values`, `value` and `at` — enough to create
+  the indicator before any data arrives. `color` is `'#hex'` or `null` (pick your own);
+  `dynamicColor: true` means the result will carry `colors`. A script with labels,
+  areas, candle colors or a table also has `labels`, `fills`, `backgrounds`, `bars` and
+  `table` there.
+- An entry of `alerts` is `{ title, text, freq }` — `title` and `text` as written,
+  `freq` — how often the signal may fire when the script itself says so: `null` (the
+  user chooses; always so for `alert()`), `'bar'` (once per candle, as soon as it comes
+  true), `'close'` (once per candle, at its close), `'all'` (on every check). In the
+  result it adds `at` (the candles) and `values` (the value there, `null` for none); an
+  engine whose text differs from candle to candle adds `texts` — one per entry of `at`.
+  `src/script-alerts.js` turns this into alert rules; another engine with the same
+  `compile()` interface, `alerts` in this shape and `options.budget` honoured (a run
+  over it fails with `E_BUDGET`) is checked the same way.
+- The parts of the result after `alerts` are the output format any engine of the chart
+  produces — the fields, the drawing objects (labels, lines, boxes, tables made on one
+  candle and changed or deleted on later ones) and the helpers to make and draw them:
+  [API.md, "Script output"](API.md#script-output).
 - `compile` and `run` never throw. A failed run is
   `{ ok: false, errors: [...], plots: [], hlines: [], markers: [] }`.
 - `run(bars, values, { budget })` lowers the work limit of one run (it cannot raise it).
 - Titles are user text: put them on the page as text (`textContent`), never as HTML.
+
+### Other symbols and intervals
+
+A script with `other()` needs more candles than the chart's. The engine says which before
+the run, you load them and pass them in (a script without `other()` has neither `requires`
+nor `requests` — check `typeof script.requests === 'function'`):
+
+```js
+script.requires;   // as written: [{ symbol: 'SPY', interval: null }, { symbol: null, interval: '1d' }] — null is "the chart's"
+const chart = { symbol: 'AAPL', interval: '1h' };
+const asks = script.requests(values, chart);
+// [{ key: 'SPY@1h', symbol: 'SPY', interval: '1h' }, { key: 'AAPL@1d', symbol: 'AAPL', interval: '1d' }]
+const data = {};
+for (const a of asks) data[a.key] = await loadBars(a.symbol, a.interval);   // bars, oldest first
+const out = script.run(bars, values, { ...chart, data });
+```
+
+- `requests(values, chart)` gives concrete pairs, each once; an interval shorter than the
+  chart's is left out (the run answers `E_DATA_LOWER`), and the chart's own symbol on its
+  own interval may be left out of `data` — the run takes `bars`. Here the list depends
+  only on the chart; `values` is there for engines whose symbols may come from parameters.
+- `data[key]` is the bars, oldest first; `null` (or no key) — not loaded yet: the run
+  fails with `E_DATA_WAIT` and you run it again when they arrive. You may also say why
+  there are none: `{ error: 'missing' }` (no such symbol), `{ error: 'interval' }` (no
+  candles on that interval), `{ error: 'limit', max }` (over your own cap of series),
+  `{ error: 'failed' }` (the request failed) — the run reports `E_DATA_MISSING`,
+  `E_DATA_NO_INTERVAL`, `E_DATA_TOO_MANY`, `E_DATA_FAILED` at the `other()` call.
+- `symbol` and `interval` of the chart are required for such a script (`E_DATA_CHART`
+  without them): the end of a chart's candle is known by its interval.
+- Give only the candles that are complete by the moment you show (a bar replay): the
+  engine never sees more than it was given.
+- The alignment is a pure function you can use yourself:
+  `alignIndex(chartTimes, chartTf, otherTimes, otherTf)` in `src/script-data.js` — for
+  every chart candle the index of the other bar, `-1` before the first one
+  ([the rules](#which-candle-goes-where-nothing-from-the-future)). With
+  `{ lookahead: true }` it takes the bar that was open when the chart's candle opened,
+  with its final values (that sees the future on history — only for a language that
+  asks for it explicitly), with `{ gaps: true }` — only on the first candle after a bar
+  became known. The same file holds the contract for any other engine with this
+  interface: `concreteRequests`, `requestKey`, `DATA_LIMITS`, `DATA_ERRORS`. The loader
+  the terminal uses — one store for all its charts, history back to the chart's first
+  candle, refresh with the chart — is `src/script-feeds.js` (`createFeedStore`).
 
 Also exported: `LIMITS`, `ERRORS` (code → English text with `{placeholders}`),
 `FUNCTIONS` (`[{ name, args, group }]` for hints), `SERIES`, `STATE` (the series of the
@@ -588,7 +916,14 @@ A script that goes over a limit gets an error — it never hangs the page.
 | `plot` and `hist` calls together | 32 |
 | `hline` calls | 32 |
 | `marker` calls | 16 |
+| `label` calls | 16 |
+| Characters in the text of a `label` or the title of a `table` row | 40 |
+| `fill`, `background` and `barcolor` calls together | 16 |
+| `table` calls (rows) | 12 |
+| Labels with a text on the screen, per indicator (the rest are dots, up to 2,000) | 200 |
+| `alert` calls | 16 |
 | `long`, `short` and `exit` calls together | 16 |
+| Different pairs of a symbol and an interval in `other()` calls | 8 |
 | Closed trades in one run of a strategy | 20,000 |
 | Arguments of `min`, `max`, `avg` | 10 |
 | Window length and history offset | 100,000 |
@@ -600,7 +935,14 @@ One pass over the candles costs one operation per candle; `wma` and `stdev` cost
 typical script on 5,000 candles takes 100,000–350,000 operations and about a
 millisecond; the heaviest script the budget lets through runs for about 0.1 s. A
 strategy adds 12 operations per candle for filling the orders and one for every value
-that follows the state of the position.
+that follows the state of the position. `other()` costs one operation per candle of the
+other series and of the chart for the alignment, plus its formula over the other series;
+the other series take part in the same work limit, and more than 100,000 of their
+candles is `E_BARS`.
+
+The terminal adds a cap of its own: all the scripts of one chart together read at most
+12 other series (`features: { scripts: { series } }`, up to 40) — each of them is a
+request on every refresh of the chart. A series over the cap is `E_DATA_TOO_MANY`.
 
 ## Errors
 
@@ -668,11 +1010,32 @@ text by code. The texts are in `ERRORS`.
 | `E_ORDER_PRICE` | {name}(): give "limit" or "stop", not both |
 | `E_ORDER_STATE` | {name}(): "{arg}" cannot take a history function of the position state — only the state itself, arithmetic and [n] |
 | `E_TRADES` | The strategy makes more than {max} trades: test fewer candles |
+| `E_LABEL_CALLS` | Too many {name}() calls: the limit is {max} |
+| `E_LABEL_TEXT` | {name}(): the text is longer than {max} characters |
+| `E_LABEL_VALUE` | {name}(): the text asks for a value, but no value is given |
+| `E_LABEL_OVERLAY` | {name}() colors the candles: add overlay(true) |
+| `E_DATA_LIMIT` | A script may use at most {max} other symbols and intervals |
+| `E_DATA_SYMBOL` | {name}(): "{text}" is not a symbol |
+| `E_DATA_INTERVAL` | {name}(): "{text}" is not an interval: write 1min, 5min, 1h, 4h, 1d, 1w, 1mo or one of your own like 45min, 3h, 2d |
+| `E_DATA_SAME` | {name}(): give another symbol or another interval |
+| `E_DATA_NESTED` | {name}() cannot be used inside the formula of another {name}() |
+| `E_DATA_STATE` | {name}(): the formula cannot use the state of the position |
+| `E_DATA_LOWER` | {name}(): the interval {text} is shorter than the interval of the chart — use the same one or a longer one |
+| `E_DATA_CHART` | {name}(): the symbol and the interval of the chart are not known |
+| `E_DATA_WAIT` | Waiting for the data of {text} |
+| `E_DATA_MISSING` | There is no symbol {text} |
+| `E_DATA_NO_INTERVAL` | There are no bars of {text} |
+| `E_DATA_FAILED` | Could not load the data of {text} |
+| `E_DATA_TOO_MANY` | Too many other symbols and intervals on this chart: the limit is {max} |
+| `E_ALERT_MANY` | Too many alert() calls: the limit is {max} |
 | `E_INTERNAL` | Internal error |
 
 `E_LENGTH`, `E_OFFSET`, `E_ARG_RANGE`, `E_BARS`, `E_BUDGET` and `E_TRADES` can also
 come from `run()` — when a length or a setting of `strategy()` depends on an input, or
 the script is too heavy for the number of candles; `E_NOT_COMPILED` is the answer of `run()` on a script that did not compile.
+`E_DATA_LOWER`, `E_DATA_CHART`, `E_DATA_WAIT`, `E_DATA_MISSING`, `E_DATA_NO_INTERVAL`,
+`E_DATA_FAILED` and `E_DATA_TOO_MANY` come only from `run()`: they depend on the chart and
+on what the host loaded.
 A run with an error returns no partial output.
 
 ## Safety
@@ -684,6 +1047,11 @@ Scripts are text written by users, so the engine treats them as untrusted input:
 - The language has no member access and no values other than numbers, number series
   and short texts. Names are looked up only in `Map`s, so `constructor`, `__proto__`
   and the like are ordinary unknown names.
-- The only texts that leave the engine are titles (with control characters removed)
-  and colors, and colors are checked against the list above and returned as `#hex`.
+- The only texts that leave the engine are titles and label texts (with control
+  characters removed, up to 80 and 40 characters) and colors, and colors are checked
+  against the list above and returned as `#hex`. The chart draws texts on its canvas
+  as plain text — a script cannot put markup on the page.
 - Every size — source, tree, nesting, outputs, candles, work per run — is capped.
+- A script names other symbols only as texts known before the run and never loads
+  anything itself: the host decides what to load and gives the candles. The engine and
+  `script-data.js` have no network, no timers and no DOM.

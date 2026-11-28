@@ -17,7 +17,7 @@ const oc = (b) => [b.open, b.close];
 test('interval ids: number and unit, whole hours become hours, limits', () => {
   assert.deepEqual(parseTf('45min'), { id: '45min', n: 45, unit: 'min', ms: 45 * MIN });
   assert.equal(canonTf('120min'), '2h');
-  for (const bad of ['0min', '24h', '60s', '31d', '13mo', '7x', '', null]) assert.equal(okTf(bad), false, String(bad));
+  for (const bad of ['0min', '24h', '60s', '366d', '13mo', '7x', '', null]) assert.equal(okTf(bad), false, String(bad));
   for (const ok of ['1s', '2min', '23h', '2d', '2w', '3mo', '12mo', '1h', '1d']) assert.equal(okTf(ok), true, ok);
 });
 

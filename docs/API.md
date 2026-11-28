@@ -61,12 +61,22 @@ interface Datafeed {
 | `name` | string | Full name (`Apple`) |
 | `label` | string, optional | Legend title; defaults to `ref` |
 | `tfs` | Interval[] | Ready-made intervals your `getBars` answers for this symbol, in toolbar order. Custom intervals are built from them; list `'1s'` only if you have one-second bars |
-| `session` | `{ tz, open }`, optional | The trading day of the symbol's exchange for the grid of custom intraday intervals: an IANA time zone and the time the first bar of the day opens (`'09:30'` or minutes). Without it the grid starts at midnight UTC — right for a market that never closes |
+| `session` | `{ tz, open, hours?, extended? }`, optional | The trading day of the symbol's exchange for the grid of custom intraday intervals: an IANA time zone and the time the first bar of the day opens (`'09:30'` or minutes). Without it the grid starts at midnight UTC — right for a market that never closes. `hours` and `extended` — the regular and the extended trading hours as session strings of Pine Script (`'0930-1600:23456'`, days 1 — Sunday … 7 — Saturday): Pine Script indicators read the zone and the hours from here (`time()`, `session.*`, the hour and the day of a daily bar — [COMPAT.md, "Time and sessions"](COMPAT.md#time-and-sessions)) |
 | `tf` | Interval | Default interval |
 | `href` | string, optional | Link “Symbol page” in the toolbar |
 | `tag` | string, optional | Small note in search results (exchange, asset class) |
+| `tick` | number, optional | The step of the price (`0.01`): `syminfo.mintick` of Pine Script scripts. Without it the step is guessed from the decimals of the last prices |
+| `lot` | number, optional | The smallest quantity (a lot of the exchange, `0.000001` of a coin): `syminfo.mincontract` — strategies round their quantity to it. Without it — 1 |
+| `pointValue` | number, optional | The value of one point of the price (a futures multiplier): `syminfo.pointvalue`. Without it — 1 |
+| `ccy` | string, optional | The currency of the price (`USD`): `syminfo.currency` |
 
 Anything else you put there comes back to you in `getBars` as `symbol`.
+
+A Pine Script script names symbols in its own notation (`"NASDAQ:AAPL"`,
+`"BINANCE:BTCUSDT"`, `"CME_MINI:ES1!"` — letters, digits and `. : - _ ^ = ! &`):
+`request.security()` asks your `resolveSymbol` with that text as it is. Answer with
+the `SymbolInfo` of your instrument (its `ref` may be your own) or `null` when you
+have none ([COMPAT.md](COMPAT.md#other-symbols-and-time-frames)).
 
 `resolveSymbol` resolving to `null` means “there is no such symbol”. The library
 remembers that for an hour (with the default storage — across page reloads too) and
@@ -84,7 +94,7 @@ ever asked for the intervals you listed in `tfs`.
 The user is not limited to `tfs`. The arrow at the end of the interval row opens a menu
 with custom intervals — 2, 3, 20, 45, 90 minutes, 2, 3, 6, 8, 12 hours, 2 and 3 days,
 2 weeks, a quarter, half a year, a year — and a field for any other (1–720 minutes,
-1–23 hours, 2–30 days, 2–52 weeks, 2–12 months, 1–59 seconds). A custom interval can be
+1–23 hours, 2–365 days, 2–52 weeks, 2–12 months, 1–59 seconds). A custom interval can be
 kept in the row (a star; up to 12, saved in `state.opts.tfs`). Its id is
 `<number><unit>` with the units `s`, `min`, `h`, `d`, `w`, `mo`: `45min`, `3h`, `2d`,
 `2w`, `3mo`, `30s` — `chart.setInterval('45min')` works too.
@@ -376,9 +386,9 @@ switched off with `features: { <name>: false }`.
 | `replay` | “Replay” button and its control strip: the charts of the tab forget what came after a chosen moment, the candles come back one by one | — See [Bar replay](#bar-replay) |
 | `levels` | Horizontal price levels from your data with labels at the price axis and a “Levels” button | `{ on: true, max: 60, ttl: 300000 }` — shown by default, how many levels to take, how long an answer is fresh (ms). Needs `providers.levels` |
 | `patterns` | Drawing tools for Elliott waves and chart patterns (ABCD, XABCD, head and shoulders…) | — See [Drawing tools](#drawing-tools) |
-| `scripts` | “My indicators”: an editor of indicators written in the formula language, saved scripts as ordinary indicators of the terminal | `{ docs }` — see [My indicators](#my-indicators) |
+| `scripts` | “My indicators”: an editor of indicators written in the formula language, saved scripts as ordinary indicators of the terminal | `{ docs, compat, compatDocs, … }` — see [My indicators](#my-indicators) |
 | `templates` | Indicator templates: a named set of indicators applied to one chart or to all charts of the tab, a default set for new charts | See [Indicator templates](#indicator-templates) |
-| `tester` | Strategy tester: a strategy written in the formula language is run over the history of the chart — the trades on the chart, a report, the equity curve and the list of trades in a panel under the charts | `{ bars: 20000, chunk: 1000, docs }` — see [Strategy tester](#strategy-tester). Loads on demand |
+| `tester` | Strategy tester: a strategy (in the formula language or in Pine Script) is run over the history of the chart — the trades on the chart, a report, the equity curve and the list of trades in a panel under the charts | `{ bars: 20000, chunk: 1000, docs, pineDocs }` — see [Strategy tester](#strategy-tester). Loads on demand |
 | `alerts` | Price alerts set on the chart: the bell button, lines that can be dragged, the chart menu; with a provider — alerts on indicators and on drawings too | See [Price alerts](#price-alerts) and [Alerts by a rule](#alerts-by-a-rule). Works alone or with `providers.alerts` |
 | `marks` | Event marks along the time axis: news, earnings, dividends, splits or your own kinds | See [Event marks](#event-marks). Needs `providers.marks` |
 | `share` | “Share” button: a link to the chart and its picture | See [Snapshot, brand and sharing](#snapshot-brand-and-sharing). The link needs `providers.share` |
@@ -693,11 +703,11 @@ providers: {
 
 | | |
 |---|---|
-| `rules(ref)` | `{ intervals, max?, used?, test? } \| null` (may be a promise). `intervals` — the chart intervals such alerts can be counted on; without the method the user sees price alerts only |
-| Rule alert | `{ id, tf, rule, every?, intra?, note?, on?, fired?, ended? }` — no `price`. `tf` is the interval of the chart it was set on; `every` — fires every time, not once; `intra` — counts the bar in progress; `ended` — the time (ms) it was taken off without firing (its drawing is over, the rule cannot be counted) |
+| `rules(ref)` | `{ intervals, max?, used?, test?, scripts? } \| null` (may be a promise). `intervals` — the chart intervals such alerts can be counted on; without the method the user sees price alerts only. `scripts: { langs, max?, used? }` — alerts on the user's own scripts: the languages the host counts (`'fcs'` — the formula language); without it such alerts are not offered |
+| Rule alert | `{ id, tf, rule, every?, intra?, note?, on?, fired?, ended?, script?, why?, repeat? }` — no `price`. `tf` is the interval of the chart it was set on; `every` — fires every time, not once; `intra` — counts the bar in progress; `ended` — the time (ms) it was taken off without firing (its drawing is over, the rule cannot be counted) |
 | `list(ref)` | Returns the rule alerts of the symbol next to the price alerts, in one array |
-| `create({ ref, tf, rule, every, intra, note })` | A rule alert arrives without `price` and with `rule` |
-| `update(id, patch, alert)` | `patch`: `{ rule?, every?, intra?, note?, on? }`. A new `rule` means the drawing of the alert was moved. The third argument is the alert as the module knows it — `alert.rule` tells the two kinds apart |
+| `create({ ref, tf, rule, every, intra, note, script? })` | A rule alert arrives without `price` and with `rule`; a rule on the user's own script brings the copy of it — `script: { lang, id, name, src, p }` (see below) |
+| `update(id, patch, alert)` | `patch`: `{ rule?, every?, intra?, note?, on?, script? }` (`script` — a new version of the script after the user edited it). A new `rule` means the drawing of the alert was moved. The third argument is the alert as the module knows it — `alert.rule` tells the two kinds apart |
 | `remove(id, alert)` | The same second argument |
 | `test(id, bars, alert)` | Optional, for a test backend that checks nothing by itself: “check this alert on the last `bars` bars now” → `{ fired }` — whether that check triggered it (an “every time” alert stays active afterwards, so the alert itself does not tell). Offered to the user only when `rules()` answered `test: true` |
 
@@ -718,7 +728,63 @@ along its continuation to the right as well), `rayLine`, `straightLine`,
 `parallelStraightLine`, `priceChannelLine`, `rect`. `log` — the chart had a logarithmic
 scale (a drawn line is then straight in log-price); `ha` — count the indicator on
 Heikin Ashi bars. The indicators: the 27 of the engine and the library's own
-(`EXTRA_INDICATORS`); an indicator written in the formula editor is not supported.
+(`EXTRA_INDICATORS`) — and the user's own scripts from the formula editor:
+
+```js
+{ t: 'ind', op: 'up', a: { k: 'fcs', l: 'p0', t: 'Fast' }, b: { k: 'num', v: 100 }, s: 'MA cross' }   // plot 0 of the script
+{ t: 'ind', op: 'any', a: { k: 'fcs', l: 'p0' }, b: { k: 'fcs', l: 'h1' } }                          // against its hline 1
+{ t: 'sig', i: 0, m: 'Fast crossed above slow at {value}', s: 'MA cross' }                          // its alert() number 0
+```
+
+**Alerts on a script.** The script is not part of the rule: the alert keeps a copy of
+it — `{ lang, id, name, src, p }`: the language, the id in "My indicators", the title,
+the text and the input values at the moment it was set — and the host counts the copy.
+`list` gives the copy back without the text, with a fingerprint `f` of it
+(`fingerprint` of `src/script-alerts.js`): when the user's saved script no longer
+matches, the alerts window offers to update the alert to the new version (`update`
+with `script`); a deleted script leaves the alert with its copy. `why` — the reason a
+host paused the alert (`'heavy'`, `'bars'`, `'run'`, `'errors'`, `'engine'`,
+`'feature'`, `'lost'`, `'data'` — it reads a symbol or an interval the host does not
+have), shown in the row. A signal may fix how often it fires (`freq` of
+the engine's `outputs.alerts`, docs/SCRIPT.md): the form then offers no choice, and the
+host stores `every`/`intra`/`repeat` from `signalModes(freq)` — `repeat`: the bar in
+progress fires on every check, not once per bar.
+
+Both engines of the library fit: the formula language (`fire-charts/script`) and the
+Pine Script compatible mode (`src/compat/index.js`, `lang: 'compat'`; its signals —
+`alertcondition()`, all the `alert()` calls together and the fills of a strategy —
+[COMPAT.md, "Alerts"](COMPAT.md#alerts)). A signal of the compatible mode may say per
+hit how eager it is on a bar in progress (`freqs`: a call that waits for the close does
+not fire within the bar) and what it says then (`early`); `evaluate()` honours both.
+A script that reads other symbols and intervals (`requests`, see "Data of other
+symbols in scripts") needs their bars: the host loads them the way its chart does and
+passes them with the rest of the run options — `scriptSource(script, values, { options })`,
+`options` an object or `(bars) => object` (`{ symbol, interval, session, data, live, now }`);
+`scriptFacts()` says `data: true` for such a script.
+
+```js
+import { compile } from 'fire-charts/script';
+import { scriptFacts, ruleFits, scriptSource, signalText, SCRIPT_ALERT_LIMITS } from 'fire-charts/script-alerts';
+
+const script = compile(copy.src);                       // the engine of copy.lang
+const facts = scriptFacts(script);                      // { ok, lines, signals, data } — or { ok: false, why: 'errors' | 'feature' | 'nothing' }
+if (!facts.ok || !ruleFits(alert.rule, facts)) refuse();
+const options = { symbol: 'NASDAQ:AAPL', interval: '1h', data: await loadBars(script.requests?.(copy.p, chart) || []) };
+const source = scriptSource(script, copy.p, { key: hashOf(copy.src), memo, options });   // a run with budgetOf(copy.lang)
+const r = evaluate({ rule: alert.rule, intra, repeat, seen, lastAt }, bars, { tf, closed, memo, script: source });
+if (source.last && !source.last.ok) countFailure(source.last.error);            // over the budget: pause after a few in a row
+if (r.fire?.what === 'sig') notify(signalText(r.fire.text || alert.rule.m, r.fire.x, fmt));
+```
+
+`scriptSource` keeps the run in `memo` by the key, the values and the bars: alerts of
+one series with the same script and values are counted once. The budget of a run on a
+host is `budgetOf(lang)` — `SCRIPT_ALERT_LIMITS.budgets`: 1,000,000 operations of the
+formula language (a twentieth of the editor's), 5,000,000 of the compatible mode (a
+sixth of its editor's; its operations are smaller); a script over it fails with
+`E_BUDGET`, and the form says so before the alert is set, counting with the same budget.
+A run of a Pine Script takes 10–150 ms on 700 bars: a server had better count it off the
+main thread (a worker). A script is user text: the engine runs it
+without `eval`, and its titles reach the page only as text.
 
 **Checking it on a server.** `src/alert-rules.js` has no DOM and no engine in it and
 runs in Node as it is (`import { cleanRule, evaluate } from 'fire-charts/alert-rules'`):
@@ -738,7 +804,7 @@ if (r.ended || !r.ok) retire(alert);                    // the drawing is over, 
 | | |
 |---|---|
 | `cleanRule(raw)` | A clean rule or `null` |
-| `evaluate(alert, bars, { tf, closed, memo })` | `{ ok, seen, lastAt, fire, ended }`. The first check of a new alert (`seen` not set) fires nothing — it marks where the alert begins. `closed` — how many bars are complete (`closedCount(bars, tf)` goes by the clock; a host that knows the trading hours may count a day bar complete at the close of the session). `memo` — a `Map` shared by the alerts of one series: an indicator is counted once for all of them |
+| `evaluate(alert, bars, { tf, closed, memo, script })` | `{ ok, seen, lastAt, fire, ended }`. `script` — the rows of the alert's script (`scriptSource`), for a rule on a script. The first check of a new alert (`seen` not set) fires nothing — it marks where the alert begins. `closed` — how many bars are complete (`closedCount(bars, tf)` goes by the clock; a host that knows the trading hours may count a day bar complete at the close of the session). `memo` — a `Map` shared by the alerts of one series: an indicator is counted once for all of them |
 | `occurrences(rule, bars, tf)` | Where the rule came true on the series — the form shows “it would have triggered N times” with it |
 | `figureAt(fig, bars, tf, log)` | A drawing as a function of the bar number: `{ kind, at(i), from, to }` |
 | `indicatorRows(name, params, bars)`, `indicatorLines(name, params)` | The values and the lines of an indicator, the engine's included |
@@ -1122,7 +1188,8 @@ start date).
 `src/script.js` is a separate module for indicators written as formulas
 (`plot(ema(close, 12) - ema(close, 26))`): `compile(source)` checks a script and
 returns its inputs and outputs, `script.run(bars, inputValues)` calculates the plots.
-It has no dependencies and no interface — the terminal's editor
+It has no interface and depends only on two pure files of the library (`script-data.js`,
+`intervals.js`) — the terminal's editor
 ([My indicators](#my-indicators)) is built on it, and you can use it without the
 terminal. Syntax, functions, result format and limits: [SCRIPT.md](SCRIPT.md).
 
@@ -1150,6 +1217,154 @@ The language of strategies, the rules of order filling (a signal is filled on th
 candle, a stop and a target within one candle count as the stop, gaps, commission and
 slippage) and the whole result: [SCRIPT.md, "Strategies"](SCRIPT.md#strategies).
 
+A strategy in Pine Script (compatible with TradingView) goes through the same
+`backtest()` — pass it compiled by `src/compat/index.js`; it is filled by the rules of
+its own language: [COMPAT.md, "Strategies"](COMPAT.md#strategies).
+
+### Data of other symbols in scripts
+
+`other(close, "SPY")` and `other(sma(close, 20), interval = "1d")` read candles the chart
+does not have. The engine does not load anything: it says what it needs, the host loads
+it and passes it in. This contract (`src/script-data.js`) is not tied to the parser of the
+language — any engine with the same `compile()` interface can use it:
+
+```js
+const script = compile(source);
+const chart = { symbol: 'AAPL', interval: '1h' };
+const asks = script.requests(inputValues, chart);  // [{ key: 'SPY@1h', symbol: 'SPY', interval: '1h' }, …]
+const data = {};
+for (const a of asks) data[a.key] = await myBars(a.symbol, a.interval);   // or null while loading, or { error }
+const out = script.run(bars, inputValues, { ...chart, data });
+```
+
+- `requests(inputValues, chart)` — concrete pairs, each once (a pair may depend on the
+  chart and, in an engine whose symbols come from parameters, on `inputValues`). Only a
+  script that reads other series has `requests` and `requires`: the result of `compile()`
+  of any other script has exactly the fields it had before.
+  `script.requires` is the same list as written in the script, `null` meaning "the
+  chart's"; an engine whose list cannot be known without the parameters may leave it
+  `null` and answer only `requests()`.
+- `data[key]`: the bars, oldest first; `null` — not loaded yet (`E_DATA_WAIT`; run again
+  when they come); `{ error: 'missing' | 'interval' | 'limit' | 'failed', max? }` — why
+  there are none, reported at the call that needed them.
+- The alignment of a series to the chart — `alignIndex(chartTimes, chartTf, otherTimes,
+  otherTf, { lookahead, gaps })` — is in the same file: by default every chart candle
+  gets the latest bar that is complete by its end, so nothing comes from the future
+  ([SCRIPT.md](SCRIPT.md#which-candle-goes-where-nothing-from-the-future)).
+- Limits: `DATA_LIMITS.perScript` (8 pairs per script — the engine refuses more at
+  compile time), `perChart` (12 — the terminal's cap for all the scripts of one chart,
+  `features.scripts.series`), `max` (40 — the most a host may allow; a Pine Script
+  script may ask for that many, as its language allows).
+- The Pine Script engine (`src/compat/`) has the same `requests()` and `data`, with
+  `requires: null` (the pairs depend on the inputs and the chart), symbols as the
+  script writes them and intervals in the library's ids; it works the expression out
+  over the other bars itself (`request.security`, [COMPAT.md](COMPAT.md#other-symbols-and-time-frames)).
+- The terminal's loader (`src/script-feeds.js`, `createFeedStore`) does the host's part:
+  one store for all its charts (two scripts or two charts on the same symbol and
+  interval share one series), the first chunk of 700 bars through your `getBars`,
+  history back to the chart's first candle in chunks of 1000 (at most 8 requests in a
+  row, 30,000 bars), a refresh of 20 bars with the chart — every time for a series on
+  the chart's interval, only when a bar of it may have closed for a longer one (a daily
+  series on an hourly chart: about once a day). Equal requests that are on the way at
+  the same moment are one call to `getBars` (`ctx.fetchBars`).
+
+## Script output
+
+What a run of a script asks the chart to draw is one format, whatever language the
+script was written in: the formula engine (`src/script.js`) produces it, and so may any
+other engine with the same interface — `compile(source)` → `{ ok, errors, inputs, meta,
+outputs, strategy, run(bars, inputValues, options) }`. The [My indicators](#my-indicators)
+module draws only what passes `normOutput()` of `src/script-output.js`, with the painter
+`src/script-draw.js`; both files have no dependencies on the interface and run in Node.
+
+```js
+import { normOutput, createObjectPool, indexOfTime, formatValue, fillValue } from './src/script-output.js';
+import { drawOutput, drawMode } from './src/script-draw.js';
+
+const out = normOutput(engine.run(bars, values), bars.length);   // every part present, every value checked
+```
+
+`compile()` of such an engine describes in `outputs` what its runs will draw, before
+any data: `plots` (`type`, `title`, `color`, `dynamicColor`, `width`, `style`, `join`,
+`base`) and `hlines` in the order of the run's, and `fills` — one entry per fill. The
+chart makes the figures of its indicator from these three lists (a line, columns or
+circles per plot; a hidden figure per level and per side of a fill keeps them in the
+scale); the other parts need nothing in advance.
+
+### The parts
+
+`n` is the number of bars the script ran on; "per bar" is an array of `n`, "per hit" — an
+array as long as `at` (`at` — ascending bar indexes). Colors are `'#rgb'`, `'#rgba'`,
+`'#rrggbb'` or `'#rrggbbaa'`; `null` (or a missing field) means the theme's color, a
+fully transparent color (`'#00000000'`) — nothing drawn. Texts are plain text: the chart
+draws them with the canvas' `fillText`, never as markup; control characters are dropped.
+
+| Part | Entries | |
+|---|---|---|
+| `plots` | `{ type, title, color, colors?, width?, style?, join?, base?, values }` | `type`: `'line'`, `'step'` (a level to the next bar, then a jump), `'hist'` (columns from `base`, 0 by default), `'area'` (a line filled down to `base`), `'circles'`. `values` and `colors` — per bar, `null` — no value. A line breaks at `null`; `join: true` carries it on |
+| `hlines` | `{ value, title, color, width, style }` | A level across the pane |
+| `markers` | `{ shape, position, title, color, colors?, y?, at }` | `shape`: `'up'`, `'down'`, `'circle'`, `'square'`, `'diamond'`, `'cross'`, `'xcross'`, `'flag'`; `position`: `'above'` / `'below'` the bar, `'top'` / `'bottom'` edge of the pane, `'price'` — at `y` (per hit) |
+| `labels` | `{ at, text, texts?, values?, y?, position, shape, size, color, colors?, textColor, digits }` | Texts by condition. `text` (or `texts` per hit) may hold `{}` / `{+}` for `values` (per hit), formatted by the chart in its language; `position`: `'above'` / `'below'` the bar or `y`; `shape`: `'callout'`, `'box'`, `'text'` or a marker shape; `size`: `'tiny'` … `'huge'` |
+| `fills` | `{ a, b, color, colors?, opacity, when? }` | The area between two series (`a`, `b` per bar, or numbers); without a color — up / down color by the sign of `a − b`; `opacity` 0–1; `when` per bar |
+| `backgrounds` | `{ at, color, colors?, opacity }` | The column of a bar through the pane |
+| `barColors` | per bar, or `null` | The color the candle of a bar is painted in |
+| `objects` | `{ labels, lines, boxes, polylines, linefills, tables }` | Drawing objects alive after the last bar, see below |
+| `candles` | `{ kind, title, color, colors?, wick, wicks?, border, borders?, none?, open, high, low, close }` | Candles of the script's own (`kind`: `'candle'` — a body with its wick, `'bar'` — open to the left, close to the right); the four prices per bar, a bar with a `null` is not drawn. Without `color` — the up / down color of the theme by close and open; `colors` per bar, `null` — no candle there; `wick` and `border` — the body's color when not given; `none: true` — nothing drawn. Their highs and lows keep the scale of the pane |
+| `alerts` | `{ title, text, freq, at, values, texts? }` | Signals for alerts ([SCRIPT.md, "Alerts"](SCRIPT.md#alerts)): not drawn, `normOutput()` leaves them out |
+
+### Drawing objects
+
+An engine that runs a script bar by bar may make an object on one bar, change it on
+later bars and delete it; what the chart draws is the objects alive after the last bar
+(during bar replay — after the last bar shown). `x` is a bar index: fractions and bars
+beyond the data (up to 100,000) are allowed, so an object may stand in the future;
+`indexOfTime(times, t)` turns a time into such an index. `y` is a value of the pane's
+scale.
+
+| Kind | Fields |
+|---|---|
+| `labels` | `x, y, yloc ('price' \| 'above' \| 'below' — above the high / below the low of bar x), text (up to 10 lines), shape, position ('above' \| 'below' \| 'left' \| 'right' \| 'center' — where the plate stands relative to the point, or 'above-right' \| 'above-left' \| 'below-right' \| 'below-left' — a corner of the plate at the point; a callout points at it), size, align, color, textColor, tooltip? (a hint under the pointer, up to 10 lines), mono?, bold?, italic? (the font)` |
+| `lines` | `x1, y1, x2, y2, color, width (1–8), style, extend ('none' \| 'left' \| 'right' \| 'both'), arrows ('none' \| 'start' \| 'end' \| 'both')` |
+| `boxes` | `left, top, right, bottom, color (border; width 0 — none), bg, width, style, extend, text, textColor, size ('tiny' … 'huge', or 'auto' — the largest font of 7–16 px that fits the box), halign, valign`; optional `wrap: 'auto'` (lines go on at the right edge, what is below the box is cut off), `mono` (a monospace font), `bold`, `italic` |
+| `polylines` | `points ([[x, y], …], up to 2,000), color, width, style, closed, bg, curved? (a smooth curve through the points)` |
+| `linefills` | `lines ([id1, id2] — two objects of lines), color, opacity? (0–1; without it an opaque color is drawn at the usual opacity of an area)`; gone with either line |
+| `tables` | `position ('top-left' … 'bottom-right', nine places), bg, border (between cells), frame, borderWidth?, frameWidth? (0–8, 1 by default; 0 — none), cells: [{ row, col, text, value?, digits?, color, bg, align, valign?, size, muted?, cols?, rows?, w?, h?, mono?, bold?, italic? }]` — a cell with `value` shows the number in the chart's language; `text` may have several lines; `cols` / `rows` — a merged cell spanning that many columns and rows from its own (the cells it covers are not given); `w` / `h` — its own width and height in percent of the pane (0 or none — by the text; what does not fit is cut off); `valign` — `'top'`, `'middle'` (default), `'bottom'`. Cells that are not given take no room |
+
+Every object may carry an `id`. The caps of one output: 500 objects of a kind (the
+newest are kept), 20 tables, 500 cells in a table.
+
+`createObjectPool(limits)` keeps the live objects of one run with the usual rule of
+such languages: each kind has a cap — 50 by default, up to 500 (`{ labels: 200 }`;
+tables up to 20) — and a new object over the cap deletes the oldest live object of its
+kind first.
+
+```js
+const pool = createObjectPool({ labels: 100 });         // per run
+const id = pool.add('labels', { x: i, y: high[i], text: 'Top', shape: 'callout' });
+pool.set(id, { y: high[i + 1] });                        // changed on a later bar
+pool.remove(id);                                         // deleted; get(id) is null, set() is false
+const line = pool.add('lines', { x1: i - 10, y1: low[i - 10], x2: i, y2: low[i], extend: 'right' });
+out.objects = pool.list();                               // { labels, lines, boxes, polylines, linefills, tables }
+pool.dropped();                                          // objects deleted because their kind was full
+pool.items('labels');                                    // the live labels as they are kept (no copies), oldest first
+```
+
+### Drawing it yourself
+
+`drawOutput(ctx2d, env)` paints a normalized output on a canvas — what the indicator's
+`draw` of the terminal does: areas behind the candles, candle colors, the bridges of
+joined lines, objects, levels, marks, labels, tables. `env` is `{ out, overlay, bars,
+range: { from, to }, bounding: { width, height }, xAxis, yAxis (convertToPixel),
+palette: { up, down, muted, text, accent, bg, line, lineColors }, font, mode, lang, tips? }`;
+`tips` — an array the painter fills with `{ x0, y0, x1, y1, text }` (pane pixels) of
+the labels with a `tooltip`, for the caller to show the hint under the pointer.
+`drawMode(pricePaneSize, narrowScreen)` says how much fits: `'full'`; `'compact'` (a
+small chart on a phone: smaller texts); `'dots'` (a small chart of a big layout, or
+any chart under 240 × 100 px: labels become dots, no texts, no tables). Labels are
+drawn newest first, at most 200 with a text per paint; the rest and those that would
+cover a drawn one become dots. `formatValue(v, digits, lang, sign)` and
+`fillValue(text, value, digits, lang)` are the number formatting of labels and tables.
+
 ## My indicators
 
 The `scripts` module is the editor of the formula language and the bridge between a
@@ -1167,17 +1382,68 @@ it sits in `cell.st.inds` next to the built-in ones, is restored after a reload,
 with the chart and removed with the cross in its legend; the gear in the legend opens
 the script in the editor. `plot()` is a line, `hist()` — columns from zero, `hline()` —
 a level across the pane, `marker()` — marks under or above the candles (at the edges of
-the pane when the script has a pane of its own). A script that cannot be calculated
+the pane when the script has a pane of its own), `label()` — texts by condition,
+`fill()` and `background()` — areas behind the candles, `barcolor()` — candle colors,
+`table()` — a table of last values in a corner ([Script output](#script-output)). A script that cannot be calculated
 (it no longer compiles, a length is out of range for the chosen parameter, too many
-candles) keeps its place and shows the error in its legend.
+candles) keeps its place and shows the error in its legend. A script that reads other
+symbols or intervals (`other()`) gets their bars from the module through your datafeed
+([above](#data-of-other-symbols-in-scripts)); until they come its legend says "loading
+data…", a symbol your `resolveSymbol` does not know is an error in the legend. The
+strategy tester and bar replay get the same bars, cut at the replay moment.
 
-The texts live in the state (`state.x.scripts = { list: [{ id, name, src, at }] }`), so
-they are saved locally and through `sync`. Limits: 50 scripts, 20,000 characters in
-one (the engine's limit), 120,000 bytes of JSON for all of them together, 10 script
-indicators on one chart. This slice may be bigger than the usual 32 KB of a module
-(up to 128 KB) — make sure your backend accepts a state of that size. Titles and
-names from a script reach the page only as text and the chart's canvas, never as
-markup; the source is run only by the formula engine.
+Titles and names from a script reach the page only as text and the chart's canvas,
+never as markup; the source is run only by its engine.
+
+### Where the texts are kept
+
+A text is a record of its own, not a part of the state: the state is synced whole on
+every change, and one Pine Script alone may be longer than a whole state should be.
+
+- **In the browser** — IndexedDB, a database named `<storageKey>-scripts`, one record
+  per script `{ id, src, lang, h, size, at }` (`src/script-texts.js`). Not localStorage:
+  a browser reads the whole localStorage of a site into memory before the first read on
+  every page of the site, and its quota is about 5 MB for the whole site.
+- **In your backend, for a signed-in user** — through the provider `scripts` (below).
+- **In the state** — only what the terminal needs to know about a script:
+  `state.x.scripts = { list: [{ id, name, lang, at, size, h }] }` (`lang` — `'fcs'` or
+  `'compat'`, `size` — UTF-8 bytes, `h` — the fingerprint of the version of the text the
+  state speaks of). About a hundred bytes per script.
+
+An entry with the text inside the slice, `{ id, name, src, at }` (how every script was
+kept before), is still valid. Such texts move to the store by themselves once it has
+taken them (and, for a signed-in user, your backend too) — after the terminal is
+`ready`, so a fresher state from `sync` is never overwritten. The texts stay inside the
+slice, as before, when there is no store: a terminal with a `storage` of your own (a
+shared chart, your own backend for the state) and no `texts` option, or a browser
+without IndexedDB. Inside the slice the old limits hold: 120,000 bytes of JSON for all
+texts together (the slice may be bigger than the usual 32 KB of a module, up to 128 KB —
+make sure your backend accepts a state of that size).
+
+While a text is on its way (IndexedDB, your backend) its indicator says "Loading the
+script…" in the legend and the editor opens it read-only; a text that is nowhere is an
+error in the legend, the indicator stays on the chart and the script can be deleted.
+
+Limits (`TEXT_LIMITS`): 50 scripts; 20,000 characters in a formula script (the engine's
+limit), 262,144 in a Pine Script (the compatible engine's limit); 256 KB of UTF-8 in any
+one text; 4 MB for all the texts of a user; 10 script indicators on one chart.
+
+```js
+// The provider: the copy of the texts in your backend for a signed-in user
+providers: {
+  scripts: {
+    list: async () => [{ id, lang, h, size, at }],            // what is there, without texts
+    get: async (ids) => [{ id, src, at }],                     // the texts (lang, h and size are counted again)
+    put: async (records) => ({ saved: [{ id }], refused: [{ id, error }] }),   // records: [{ id, src, at }]
+    remove: async (ids) => {},
+  },
+},
+```
+
+A rejected promise means "no network": the copy is sent again a little later and at the
+next start. A refused record stays in the browser only (the list says so). The module
+calls the provider only when `sync.load()` reported a signed-in user and only in a
+terminal that keeps its own state (`ctx.storageKey`, [FEATURES.md](FEATURES.md)).
 
 ```js
 const chart = await createFireChart(el, {
@@ -1200,18 +1466,24 @@ call) they are the plain synchronous methods of the table.
 | Option of `features.scripts` | | |
 |---|---|---|
 | `docs` | string | Address the cheat sheet's "Full language reference" link opens. Default: `docs/SCRIPT.md` of this repository |
+| `compatDocs` | string | With `compat`: the address the cheat sheet of a script in Pine Script links to ("Pine Script: what works") — for such a text the sheet is a short one of its own instead of the formula language. Default: `docs/COMPAT.md` of this repository |
+| `series` | number | Other series (`other()`: a symbol and an interval) all the scripts of one chart may read together: 12 by default, 1–40. Each is a request on every refresh of the chart (a longer interval — only when its bar closes) |
+| `index` | string | The symbol the examples with another symbol compare to, as your datafeed names it. Default: `"SPY"` |
+| `texts` | object | A store of texts of your own instead of IndexedDB: `{ all(), put(records), remove(ids) }`, each returning a promise (`memoryTexts()` and `idbTexts(name)` of `src/script-texts.js` have this interface). With it the texts are kept apart in any terminal, even with a `storage` of your own |
+| `compat` | boolean | `true` — the editor also takes **Pine Script** (compatible with TradingView, versions 5 and 6): a text with `//@version=…`, `indicator(…)` or dotted names (`ta.sma`) is compiled by the compatible engine (`src/compat/`), which loads with `import()` at the first such script; the list gets "New Pine Script indicator" and marks such scripts. Default: `false` — only the formula language. What works — [COMPAT.md](COMPAT.md) |
 
 | Event | |
 |---|---|
-| `scripts:change` | `list` — a script was saved or deleted: `[{ id, name, src, at }]` |
+| `scripts:change` | `list` — a script was saved or deleted, or a text came from the store: `[{ id, name, lang?, at, size?, h?, src }]` (`src` is `null` while the text is not here) |
 | `scripts:apply` | `{ id, cell, on }` — a script was put on a chart, got other parameter values there (`on: true`) or was taken off it (`on: false`) |
 | `scripts:strategy` | `cell` — a chart has a strategy on it (the strategy tester loads on this event) |
+| `scripts:data` | `{ cell }` — the bars of other symbols or intervals that the scripts of a chart read came or changed; the scripts of the chart were calculated again |
 
 | Control object | |
 |---|---|
-| `chart.scripts.open(target?)` | Open the window: on a saved script (`id`), on an example (`{ example: 'macd' \| 'bollinger' \| 'cross' \| 'rsi' \| 'breakout' \| 'crossStrategy' \| 'breakoutStrategy' \| 'rsiStrategy' }`), on a new script (`{ fresh: true }`) or a new strategy (`{ strategy: true }`), or where the user left it |
-| `chart.scripts.list()` | A copy of the saved scripts |
-| `chart.scripts.save({ id?, name, source })` | Save a new script or replace an existing one; charts that show it are redrawn. Returns `{ id }` or `{ why }`: `'empty'`, `'long'`, `'count'`, `'full'` |
+| `chart.scripts.open(target?)` | Open the window: on a saved script (`id`), on an example (`{ example: 'macd' \| 'bollinger' \| 'cross' \| 'rsi' \| 'breakout' \| 'rsiLabels' \| 'maCloud' \| 'trendBackground' \| 'relative' \| 'daily' \| 'crossStrategy' \| 'breakoutStrategy' \| 'rsiStrategy' }`), on a new script (`{ fresh: true }`), a new strategy (`{ strategy: true }`) or, with `compat`, a new Pine Script indicator (`{ compat: true }`; without the `compat` option — a new script), or where the user left it |
+| `chart.scripts.list()` | A copy of the saved scripts, each with its text (`src`, `null` while it is on its way) |
+| `chart.scripts.save({ id?, name, source })` | Save a new script or replace an existing one; charts that show it are redrawn. Returns `{ id }` or `{ why }`: `'empty'`, `'long'` (over the limit of its language), `'big'` (over 256 KB), `'count'`, `'full'` |
 | `chart.scripts.apply(id, cell?, values?)` | Put the script on a chart (the active one by default), or change its parameter values. Returns `{ ok }` or `{ why }`: `'unknown'`, `'errors'`, `'perChart'`, `'inds'` |
 | `chart.scripts.unapply(id, cell?)` | Take it off a chart |
 | `chart.scripts.remove(id)` | Delete the script and take it off every chart of every tab |
@@ -1221,7 +1493,8 @@ In the editor: `Ctrl+S` — save, `Ctrl+Enter` — apply to chart, `Tab` — two
 
 ## Strategy tester
 
-A script with `strategy()` is a trading strategy ([SCRIPT.md, "Strategies"](SCRIPT.md#strategies)).
+A script with `strategy()` is a trading strategy ([SCRIPT.md, "Strategies"](SCRIPT.md#strategies);
+in Pine Script — [COMPAT.md, "Strategies"](COMPAT.md#strategies)).
 It is written, saved and put on a chart in "My indicators" like any script; the
 `tester` module runs it over history and shows the result:
 
@@ -1276,6 +1549,7 @@ methods, or at once when the report was left open.
 | `bars` | number | Candles in one test at most: 20,000 by default, up to 100,000 (the limit of the formula engine: 55–70 ms on a desktop, up to 0.45 s on a slow phone) |
 | `chunk` | number | Candles per history request, 1000 by default |
 | `docs` | string | Address the "The rules of the test" link opens. Default: `docs/SCRIPT.md#how-orders-are-filled` of this repository |
+| `pineDocs` | string | The same for a strategy in Pine Script, which is filled by the rules of that language. Default: `docs/COMPAT.md#how-orders-are-filled` of this repository |
 
 | Event | |
 |---|---|

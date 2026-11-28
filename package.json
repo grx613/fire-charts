@@ -1,6 +1,6 @@
 {
   "name": "fire-charts",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Free trading chart terminal for the browser: tabs, multi-chart layouts, drawing tools, 100 indicators. Bring your own data. MIT-0, no attribution required.",
   "type": "module",
   "main": "src/fire-charts.js",
@@ -9,8 +9,11 @@
     "./calc": "./src/calc.js",
     "./indicators": "./src/indicators.js",
     "./script": "./src/script.js",
+    "./script-output": "./src/script-output.js",
+    "./script-draw": "./src/script-draw.js",
     "./backtest": "./src/backtest.js",
     "./alert-rules": "./src/alert-rules.js",
+    "./script-alerts": "./src/script-alerts.js",
     "./i18n": "./src/i18n.js",
     "./plugins": "./src/plugins.js",
     "./style.css": "./src/fire-charts.css"

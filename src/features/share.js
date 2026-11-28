@@ -40,8 +40,13 @@ import { LIMITS, normDrawing } from '../calc.js';
 import { brandOf, captionOf, snapshotBlob } from './snapshot.js';
 
 export const SHARE_VERSION = 1;
-/** Caps of the extras feature modules add to a shared chart (payload.x): modules, and characters of JSON of all of them together. */
-export const SHARE_LIMITS = { extras: 8, extraChars: 65536, notes: 3, note: 200 };
+/**
+ * Caps of the extras feature modules add to a shared chart (payload.x):
+ * modules, and characters of JSON of all of them together — room for the
+ * texts of "My indicators" on the chart (up to 120,000 bytes: a long Pine
+ * Script goes with the link too) and a little more for the other modules.
+ */
+export const SHARE_LIMITS = { extras: 8, extraChars: 131072, notes: 3, note: 200 };
 const NAME_OK = /^[a-z][a-z0-9-]{1,23}$/;
 
 /**

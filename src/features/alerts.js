@@ -30,12 +30,16 @@
 // Alerts by a rule — "the price crossed this drawing", "RSI went above 70",
 // "the fast average crossed the slow one" — need a host that checks them
 // while the page is closed, so they exist only with a provider that has
-//     rules(ref) → { intervals: ['1h', '1d', …], max?, used?, test? } | null    optional, may return a promise
-// Such an alert is { id, tf, rule, every?, intra?, note?, on?, fired?, ended? }
+//     rules(ref) → { intervals: ['1h', '1d', …], max?, used?, test?, scripts? } | null    optional, may return a promise
+// Such an alert is { id, tf, rule, every?, intra?, note?, on?, fired?, ended?, script?, why? }
 // (no `price`); `list` returns them next to the price alerts, `create` gets
-// { ref, tf, rule, every, intra, note }, `update(id, patch, alert)` and
+// { ref, tf, rule, every, intra, note, script? }, `update(id, patch, alert)` and
 // `remove(id, alert)` get the alert as the third / second argument to tell the
-// two kinds apart. The forms, the marks on the chart and the calculations
+// two kinds apart. An alert on a line or a signal of the user's own script
+// (features/scripts.js) carries a copy of it — `script: { lang, id, name, src, p }`
+// to `create`, `{ lang, id, name, f, p }` back from `list` (f — fingerprint of
+// the text) — and `rules().scripts: { langs, max, used }` says which languages
+// the host counts. The forms, the marks on the chart and the calculations
 // (alert-rules-ui.js, alert-rules.js) load on demand; the rule and its check
 // are pure functions a server can run too — docs/API.md, "Alerts by a rule".
 //
@@ -63,8 +67,11 @@ export const RULE_TOOLS = ['segment', 'rayLine', 'straightLine', 'horizontalStra
 export const sameFigure = (fig, drawing) => Boolean(fig && drawing && fig.n === drawing.n && Array.isArray(fig.p) && Array.isArray(drawing.p) && fig.p.length <= drawing.p.length && fig.p.every((pt, i) => Array.isArray(pt) && pt[0] === (drawing.p[i]?.[0] ?? null) && pt[1] === (drawing.p[i]?.[1] ?? null)));
 /** What the host said about alerts by a rule for a symbol: { ok, intervals, max, used, test }. */
 export function cleanCaps(v) {
-  if (!v || typeof v !== 'object' || v.supported === false || !Array.isArray(v.intervals)) return { ok: false, intervals: [], max: 0, used: 0, test: false };
-  return { ok: true, intervals: v.intervals.filter((x) => typeof x === 'string').slice(0, 40), max: Number(v.max) || 0, used: Number(v.used) || 0, test: Boolean(v.test) };
+  if (!v || typeof v !== 'object' || v.supported === false || !Array.isArray(v.intervals)) return { ok: false, intervals: [], max: 0, used: 0, test: false, scripts: { langs: [], max: 0, used: 0 } };
+  // scripts — alerts on the user's own scripts: the languages the host can count, how many there may be
+  const sc = v.scripts && typeof v.scripts === 'object' ? v.scripts : {};
+  const scripts = { langs: (Array.isArray(sc.langs) ? sc.langs : []).filter((x) => typeof x === 'string').slice(0, 8), max: Number(sc.max) || 0, used: Number(sc.used) || 0 };
+  return { ok: true, intervals: v.intervals.filter((x) => typeof x === 'string').slice(0, 40), max: Number(v.max) || 0, used: Number(v.used) || 0, test: Boolean(v.test), scripts };
 }
 
 /** A note is one short line of plain text. */

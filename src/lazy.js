@@ -15,7 +15,8 @@ export const scripts = lazyFeature({
   order: 310,
   strings,
   load: () => import('./features/scripts.js'),
-  // The same cap the module asks for (SCRIPT_STATE_MAX): the texts of the scripts live in the slice
+  // The same cap the module asks for (SCRIPT_STATE_MAX): a slice may still hold texts inside it (kept
+  // so before the texts were kept apart, a shared chart, a terminal without a store of texts)
   max: 131072,
   keep: (raw) => (raw && typeof raw === 'object' && Array.isArray(raw.list) && raw.list.length ? { list: raw.list.slice(0, 50) } : undefined),
   // Saved scripts: their indicators may stand on the charts and are listed in the Indicators dialog
