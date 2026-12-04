@@ -17,13 +17,23 @@
 //   poll     — ms between quote requests (20000; not below 5000)
 //   width    — panel width in px (272)
 //   sources  — [{ title, load: async () => refs }] entries of the list menu that add symbols in bulk
-// Events: 'watchlist:open' (ref), 'watchlist:toggle' (open), 'watchlist:change' (lists).
+//   logo     — (ref) => image URL or '': a small logo at the start of a row. Without
+//              the option there is no logo column; a symbol without a logo (or an
+//              image of 1×1 px, or a failed one) gets a badge with its first letter
+// Favorites: a star on every row; starred symbols stay at the top of the list
+// and have their own tab. They are one ordered set for all lists (state.x.watchlist.fav).
+// Change column: in percent or in the units of the price ("%" / plus-minus sign next to the
+// tabs); the choice is one for all lists and tabs (state.x.watchlist.units: 'abs').
+// Events: 'watchlist:open' (ref), 'watchlist:toggle' (open), 'watchlist:change' (lists),
+// 'watchlist:fav' (favorites).
 // Control object: chart.watchlist.show() / hide() / toggle() / shown() / lists() /
-// refs() / add(ref) / remove(ref) / quotes() / refresh().
+// refs() / add(ref) / remove(ref) / quotes() / refresh() / favorites() / favorite(ref, on?) /
+// units(u?) — the change column: 'pct' or 'abs'.
 import strings from './watchlist.i18n.js';
+import { isExprRef } from '../expr.js';
 
-/** Caps of the saved slice: lists, symbols and sections per list, title length, JSON size of all items. */
-export const WATCHLIST_LIMITS = { lists: 10, items: 100, sections: 20, name: 40, chars: 24000 };
+/** Caps of the saved slice: lists, symbols and sections per list, favorites, title length, JSON size of all items. */
+export const WATCHLIST_LIMITS = { lists: 10, items: 100, sections: 20, fav: 100, name: 40, chars: 24000 };
 
 // A title as one line: control characters and runs of white space become a single space
 const cleanText = (v, max) => (typeof v === 'string' ? v.replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, max).trim() : '');
@@ -62,19 +72,30 @@ export function normItems(raw, okRef = looseRef, budget = { left: WATCHLIST_LIMI
   return items;
 }
 
+/** Favorites: symbols only, in their order, no repeats, within the cap and the JSON budget. */
+export function normFav(raw, okRef = looseRef, budget = { left: WATCHLIST_LIMITS.chars }) {
+  return normItems(Array.isArray(raw) ? raw.filter((x) => typeof x === 'string') : [], okRef, budget).slice(0, WATCHLIST_LIMITS.fav);
+}
+
 /**
- * Normalizer of state.x.watchlist: { open?, cur?, lists?: [{ name, items }] }.
+ * Normalizer of state.x.watchlist: { open?, cur?, lists?: [{ name, items }], fav?: [ref], view?: 'fav', units?: 'abs' }.
+ * `units: 'abs'` — the change column shows the change in the units of the price; percent is the default and is not stored.
  * Nothing stored → undefined (the host's default list stays in effect); `lists`
- * appears once the user changes something. The result always fits the cap of
- * a module slice, so a long list is trimmed, not lost.
+ * appears once the user changes a list — a star alone does not turn the default
+ * list into a saved one. The result always fits the cap of a module slice, so a
+ * long list is trimmed, not lost; the favorites take their share of the budget first.
  */
 export function normWatchlist(raw, h) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const okRef = typeof h?.okRef === 'function' ? h.okRef : looseRef;
   const out = {};
   if (typeof raw.open === 'boolean') out.open = raw.open;
+  if (raw.view === 'fav') out.view = 'fav';
+  if (raw.units === 'abs') out.units = 'abs';
+  const budget = { left: WATCHLIST_LIMITS.chars };
+  const fav = normFav(raw.fav, okRef, budget);
+  if (fav.length) out.fav = fav;
   if (Array.isArray(raw.lists)) {
-    const budget = { left: WATCHLIST_LIMITS.chars };
     const lists = [];
     for (const l of raw.lists) {
       if (lists.length >= WATCHLIST_LIMITS.lists) break;
@@ -109,25 +130,113 @@ export function moveItem(items, from, to) {
   return out;
 }
 
+/**
+ * Rows of the panel in display order: [{ item, li, fi, block }] — `li` is the index
+ * in the list items (-1: not in this list), `fi` in the favorites (-1: not starred),
+ * `block` is 'fav' or 'list'. View 'all': the starred symbols of the list first, in
+ * the order of the favorites, then the rest of the list with its sections. View
+ * 'fav': all favorites. A row moves only inside its block.
+ */
+export function viewEntries(items, fav, view) {
+  const list = Array.isArray(items) ? items : [];
+  const stars = Array.isArray(fav) ? fav : [];
+  if (view === 'fav') return stars.map((item, fi) => ({ item, li: list.indexOf(item), fi, block: 'fav' }));
+  const at = new Map(stars.map((r, k) => [r, k]));
+  const top = [];
+  const rest = [];
+  list.forEach((item, li) => {
+    if (typeof item === 'string' && at.has(item)) top.push({ item, li, fi: at.get(item), block: 'fav' });
+    else rest.push({ item, li, fi: -1, block: 'list' });
+  });
+  return [...top.sort((a, b) => a.fi - b.fi), ...rest];
+}
+
 /** Index of the next symbol from `from` in direction `dir` (section headers are skipped), or -1. */
 export function stepIndex(items, from, dir) {
   for (let i = from + dir; i >= 0 && i < items.length; i += dir) if (typeof items[i] === 'string') return i;
   return -1;
 }
 
-/** Last price and change for the day from the last two daily bars; null when there is nothing to show. */
-export function quoteOfBars(bars) {
+// An expression ('=RU:SBER/VIZ:IMOEX', '=2*RU:GAZP-RU:LKOH' — features/ratio.js) gets a
+// percent change only while it reads like a price: both closes above zero and the
+// day's move within EXPR_PCT_MAX of the previous close. A spread that sits near zero
+// (SBER−SBERP: 1 → 2 is "+100%") or below it shows the change in its own units, with a sign
+export const EXPR_PCT_MAX = 0.2;
+
+/**
+ * Last price and change for the day from the last two daily bars; null when there is
+ * nothing to show. { expr: true } — the bars of an expression (the rule above):
+ * `change` always, `changePct` only when it means something.
+ */
+export function quoteOfBars(bars, { expr = false } = {}) {
   const list = Array.isArray(bars) ? bars : [];
   const last = list[list.length - 1];
   const prev = list[list.length - 2];
   if (!last || !Number.isFinite(last.close)) return null;
   const q = { price: last.close };
   if (Number.isFinite(last.timestamp)) q.time = last.timestamp;
-  if (prev && Number.isFinite(prev.close) && prev.close > 0) {
-    q.change = last.close - prev.close;
-    q.changePct = (q.change / prev.close) * 100;
+  if (!prev || !Number.isFinite(prev.close)) return q;
+  const change = last.close - prev.close;
+  if (!expr) {
+    if (prev.close > 0) {
+      q.change = change;
+      q.changePct = (change / prev.close) * 100;
+    }
+    return q;
   }
+  q.change = change;
+  if (prev.close > 0 && last.close > 0 && Math.abs(change) <= EXPR_PCT_MAX * prev.close) q.changePct = (change / prev.close) * 100;
   return q;
+}
+
+/**
+ * A change in the units of the price, with a sign: +12.40, −0.0350, 0.00. With
+ * `price` the decimals are those of the price (SBER 283.54: −1.22, not −1.2193);
+ * without it they follow the size of the change itself (a spread near zero).
+ */
+export function fmtChange(change, lang = 'en', price = NaN) {
+  if (!Number.isFinite(change)) return '';
+  const digits = Number.isFinite(price) && price !== 0 ? digitsOf(price) : null;
+  const text = digits ? fmtNum(Math.abs(change), lang, digits) : change === 0 ? fmtPrice(1, lang).replace(/1/, '0') : fmtPrice(Math.abs(change), lang);
+  const zero = Number(text.replace(/[^0-9]/g, '')) === 0;
+  return `${zero ? '' : change > 0 ? '+' : '−'}${text}`;
+}
+
+/**
+ * The change for the day in the units of the price: the quote's own `change`, or
+ * from the percent and the price (price − price / (1 + pct/100)); NaN when neither.
+ */
+export function changeOf(q) {
+  if (!q) return NaN;
+  if (Number.isFinite(q.change)) return q.change;
+  const k = 1 + q.changePct / 100;
+  return Number.isFinite(q.price) && Number.isFinite(q.changePct) && k > 0 ? q.price - q.price / k : NaN;
+}
+
+/** The change column: 'pct' (default) or 'abs' (units of the price). */
+export const unitsOf = (s) => (s?.units === 'abs' ? 'abs' : 'pct');
+
+/**
+ * Text and color of the change cell of a row: { text, dir }. `units` — 'pct' or
+ * 'abs'. An expression without a meaningful percent shows its change in its own
+ * units in either mode (quoteOfBars); without the change in units a row falls
+ * back to the percent. The color follows the sign of what is shown.
+ */
+export function changeCell(q, { units = 'pct', expr = false, lang = 'en' } = {}) {
+  if (!q) return { text: '', dir: '' };
+  const signDir = (change, text) => (Number(text.replace(/[^0-9]/g, '')) === 0 ? '' : change > 0 ? 'up' : 'down');
+  if (expr && !Number.isFinite(q.changePct) && Number.isFinite(q.change)) {
+    const text = fmtChange(q.change, lang);
+    return { text, dir: signDir(q.change, text) };
+  }
+  if (units === 'abs') {
+    const change = changeOf(q);
+    if (Number.isFinite(change)) {
+      const text = fmtChange(change, lang, q.price);
+      return { text, dir: signDir(change, text) };
+    }
+  }
+  return { text: fmtPct(q.changePct, lang), dir: dirOf(q.changePct) };
 }
 
 /** A quote of the host provider reduced to what the panel uses; null when it has no price. */
@@ -146,15 +255,17 @@ const digitsOf = (price) => {
   const a = Math.abs(price);
   return a >= 100000 ? [0, 0] : a >= 100 ? [2, 2] : a >= 10 ? [2, 3] : a >= 1 ? [2, 4] : a >= 0.01 ? [4, 5] : [6, 8];
 };
+function fmtNum(v, lang, [min, max]) {
+  try {
+    return v.toLocaleString(lang, { minimumFractionDigits: min, maximumFractionDigits: max });
+  } catch {
+    return String(Number(v.toFixed(max)));
+  }
+}
 /** Price as text: the number of decimals follows the size of the price. */
 export function fmtPrice(price, lang = 'en') {
   if (!Number.isFinite(price)) return '';
-  const [min, max] = digitsOf(price);
-  try {
-    return price.toLocaleString(lang, { minimumFractionDigits: min, maximumFractionDigits: max });
-  } catch {
-    return String(Number(price.toFixed(max)));
-  }
+  return fmtNum(price, lang, digitsOf(price));
 }
 /** Change in percent as text with a sign: +1.25%, −0.40%, 0.00%. */
 export function fmtPct(pct, lang = 'en') {
@@ -183,21 +294,46 @@ const CSS = `
 .fc-watchlist .fc-panel-b { display: flex; flex-direction: column; overflow: hidden; }
 .fc-watchlist-list { flex: 1 1 auto; min-height: 0; padding: 2px 0; overflow-y: auto; outline: none; }
 .fc-watchlist-row, .fc-watchlist-sec { user-select: none; -webkit-user-select: none; }
-.fc-watchlist-row { display: grid; grid-template-columns: minmax(0, 1fr) auto 24px; column-gap: 6px; row-gap: 1px; align-items: baseline; padding: 5px 2px 5px 8px; border-left: 2px solid transparent; cursor: pointer; }
+.fc-watchlist-tabs { flex: none; display: flex; gap: 4px; padding: 4px 6px; border-bottom: 1px solid var(--fc-line); }
+.fc-watchlist-tab { display: inline-flex; flex: 1 1 auto; align-items: center; justify-content: center; gap: 5px; min-width: 0; min-height: 28px; padding: 0 8px; border: 0; border-radius: var(--fc-radius); background: none; color: var(--fc-muted); font: inherit; font-size: 12px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.fc-watchlist-tab:hover { color: var(--fc-text); background: color-mix(in srgb, var(--fc-text) 7%, transparent); }
+.fc-watchlist-tab.on { color: var(--fc-text); background: color-mix(in srgb, var(--fc-accent) 14%, transparent); }
+.fc-watchlist-tab svg { flex: none; width: 14px; height: 14px; }
+.fc-watchlist-tab.on svg { color: var(--fc-accent); fill: currentColor; }
+.fc-watchlist-tab span { overflow: hidden; text-overflow: ellipsis; }
+.fc-watchlist-tab em { font-style: normal; font-weight: 400; color: var(--fc-muted); font-variant-numeric: tabular-nums; }
+.fc-watchlist-units { flex: none; display: inline-flex; align-self: center; gap: 1px; padding: 2px; border-radius: var(--fc-radius); background: color-mix(in srgb, var(--fc-text) 7%, transparent); }
+.fc-watchlist-unit { min-width: 22px; min-height: 24px; padding: 0 4px; border: 0; border-radius: var(--fc-radius); background: none; color: var(--fc-muted); font: inherit; font-size: 12px; font-weight: 700; line-height: 1; cursor: pointer; }
+.fc-watchlist-unit:hover { color: var(--fc-text); }
+.fc-watchlist-unit.on { color: var(--fc-text); background: color-mix(in srgb, var(--fc-accent) 22%, transparent); }
+.fc-watchlist-unit:focus-visible { outline: 2px solid var(--fc-accent); outline-offset: -2px; }
+.fc-watchlist-row { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto 24px; column-gap: 6px; row-gap: 1px; align-items: baseline; padding: 5px 2px 5px 0; border-left: 2px solid transparent; cursor: pointer; }
+.fc-watchlist-logos .fc-watchlist-row { grid-template-columns: 24px 20px minmax(0, 1fr) auto 24px; }
 .fc-watchlist-row:hover { background: color-mix(in srgb, var(--fc-text) 6%, transparent); }
 .fc-watchlist-row.on { border-left-color: var(--fc-accent); background: color-mix(in srgb, var(--fc-accent) 13%, transparent); }
 .fc-watchlist-row:focus-visible, .fc-watchlist-sec:focus-visible { outline: 2px solid var(--fc-accent); outline-offset: -2px; }
-.fc-watchlist-row b { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-watchlist-row span { grid-row: 2; color: var(--fc-muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-watchlist-px, .fc-watchlist-pct { font-style: normal; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
-.fc-watchlist-px { position: relative; min-height: 1.3em; font-weight: 600; }
+.fc-watchlist-row.fc-watchlist-favend { margin-bottom: 3px; border-bottom: 1px solid var(--fc-line); }
+.fc-watchlist-row b { grid-column: 2; grid-row: 1; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-watchlist-name { grid-column: 2; grid-row: 2; color: var(--fc-muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-watchlist-px, .fc-watchlist-pct { grid-column: 3; font-style: normal; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.fc-watchlist-logos .fc-watchlist-row b, .fc-watchlist-logos .fc-watchlist-name { grid-column: 3; }
+.fc-watchlist-logos .fc-watchlist-px, .fc-watchlist-logos .fc-watchlist-pct { grid-column: 4; }
+.fc-watchlist-px { grid-row: 1; position: relative; min-height: 1.3em; font-weight: 600; }
 .fc-watchlist-px.fc-watchlist-late::after { content: '*'; position: absolute; top: 0; left: 100%; color: var(--fc-muted); font-weight: 400; }
 .fc-watchlist-pct { grid-row: 2; min-width: 52px; min-height: 1.3em; color: var(--fc-muted); font-size: 12px; }
+.fc-watchlist-star { display: inline-flex; grid-column: 1; grid-row: 1 / span 2; align-self: center; align-items: center; justify-content: center; width: 24px; height: 26px; padding: 0; border: 0; border-radius: var(--fc-radius); background: none; color: var(--fc-muted); opacity: .55; cursor: pointer; }
+.fc-watchlist-star svg { width: 15px; height: 15px; }
+.fc-watchlist-star:hover, .fc-watchlist-star:focus-visible { opacity: 1; color: var(--fc-text); }
+.fc-watchlist-star.on { opacity: 1; color: var(--fc-accent); }
+.fc-watchlist-star.on svg { fill: currentColor; }
+.fc-watchlist-logo { position: relative; display: inline-flex; grid-column: 2; grid-row: 1 / span 2; align-self: center; align-items: center; justify-content: center; width: 20px; height: 20px; overflow: hidden; border-radius: 50%; background: color-mix(in srgb, var(--fc-text) 12%, transparent); color: var(--fc-muted); font-size: 10px; font-weight: 700; line-height: 1; }
+.fc-watchlist-logo img { position: absolute; inset: 0; width: 100%; height: 100%; padding: 2px; box-sizing: border-box; object-fit: contain; opacity: 0; }
+.fc-watchlist-logo.fc-watchlist-img img { opacity: 1; background: var(--fc-logo-bg, #fff); border-radius: 50%; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fc-text) 14%, transparent); }
 .fc-watchlist-pct.fc-watchlist-up { color: var(--fc-up); }
 .fc-watchlist-pct.fc-watchlist-down { color: var(--fc-down); }
 .fc-watchlist-sec { display: flex; align-items: center; gap: 6px; min-height: 28px; padding: 6px 2px 0 10px; color: var(--fc-muted); font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
 .fc-watchlist-sec span { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc-watchlist-more { display: inline-flex; grid-column: 3; grid-row: 1 / span 2; align-self: center; align-items: center; justify-content: center; flex: none; width: 24px; height: 26px; padding: 0; border: 0; border-radius: var(--fc-radius); background: none; color: var(--fc-muted); visibility: hidden; }
+.fc-watchlist-more { display: inline-flex; grid-column: -2; grid-row: 1 / span 2; align-self: center; align-items: center; justify-content: center; flex: none; width: 24px; height: 26px; padding: 0; border: 0; border-radius: var(--fc-radius); background: none; color: var(--fc-muted); visibility: hidden; }
 .fc-watchlist-more:hover { background: color-mix(in srgb, var(--fc-text) 10%, transparent); color: var(--fc-text); }
 .fc-watchlist-row:hover .fc-watchlist-more, .fc-watchlist-sec:hover .fc-watchlist-more, .fc-watchlist-row:focus-visible .fc-watchlist-more, .fc-watchlist-sec:focus-visible .fc-watchlist-more, .fc-watchlist-more:focus-visible { visibility: visible; }
 .fc-watchlist-drag .fc-watchlist-more { visibility: hidden; }
@@ -218,6 +354,11 @@ const CSS = `
 }
 @media (max-width: 640px) {
   .fc-watchlist-row { padding-top: 8px; padding-bottom: 8px; }
+  .fc-watchlist-tab { min-height: 34px; }
+  .fc-watchlist-unit { min-width: 30px; min-height: 30px; }
+  .fc-watchlist-row { grid-template-columns: 30px minmax(0, 1fr) auto 24px; }
+  .fc-watchlist-logos .fc-watchlist-row { grid-template-columns: 30px 20px minmax(0, 1fr) auto 24px; }
+  .fc-watchlist-star { width: 30px; height: 34px; }
 }
 `;
 
@@ -234,6 +375,7 @@ export default {
     const pollMs = Math.max(5000, Number(cfg.poll) || 20000);
     const browseMs = Number.isFinite(cfg.browseDelay) ? cfg.browseDelay : 150;
     const sources = (Array.isArray(cfg.sources) ? cfg.sources : []).filter((s) => s && s.title && typeof s.load === 'function');
+    const logoOf = typeof cfg.logo === 'function' ? cfg.logo : null;
     const narrow = () => Boolean(globalThis.matchMedia?.('(max-width: 640px)').matches);
     const ICON = {
       list: ui.icon(`<path d="M3 5h8M3 10h8M3 15h8"/>${ui.dot(15.500, 5)}${ui.dot(15.500, 10)}${ui.dot(15.500, 15)}`),
@@ -251,14 +393,65 @@ export default {
     const curIndex = () => Math.min(lists().length - 1, Math.max(0, slice().cur || 0));
     const cur = () => lists()[curIndex()];
     const listTitle = (l, k) => l.name || (k === 0 ? T('Watchlist') : `${T('List')} ${k + 1}`);
+    // Favorites — one ordered set for all lists; the tab of the panel: 'all' (the list) or 'fav'
+    const favs = () => slice().fav || [];
+    const view = () => (slice().view === 'fav' ? 'fav' : 'all');
+    // A list operation (switch, new list, import, new section) brings the user back to the list
     function update(fn) {
       const s = slice();
       const next = { cur: curIndex(), lists: lists().map((l) => ({ name: l.name, items: l.items.slice() })) };
       if (typeof s.open === 'boolean') next.open = s.open;
+      if (s.fav) next.fav = s.fav.slice();
+      if (s.view) next.view = s.view;
+      if (s.units) next.units = s.units;
       fn(next, next.lists[next.cur]);
       ctx.store.set(normWatchlist(next, { okRef: C.okRef }));
       render();
       ctx.emit('watchlist:change', JSON.parse(JSON.stringify(lists())));
+    }
+    // Favorites and the tab only: the default list stays the default (no `lists` in the state)
+    function patch(fn) {
+      const next = { ...slice(), fav: favs().slice() };
+      fn(next);
+      ctx.store.set(normWatchlist(next, { okRef: C.okRef }));
+      render();
+    }
+    /** Star (on = true), unstar (false) or toggle (undefined); true when the favorites changed. */
+    function setFav(ref, on) {
+      const has = favs().includes(ref);
+      const want = on === undefined ? !has : Boolean(on);
+      if (want === has) return false;
+      if (want && !C.okRef(ref)) return false;
+      if (want && favs().length >= WATCHLIST_LIMITS.fav) {
+        say(`${T('Favorites are full')}: ${WATCHLIST_LIMITS.fav}`);
+        return false;
+      }
+      patch((next) => (next.fav = want ? [...next.fav, ref] : next.fav.filter((r) => r !== ref)));
+      ctx.emit('watchlist:fav', favs().slice());
+      if (want && panel?.shown && !quotes.has(ref)) tick();
+      return true;
+    }
+    function setView(v) {
+      if (view() === v) return;
+      focusI = -1;
+      patch((next) => {
+        if (v === 'fav') next.view = 'fav';
+        else delete next.view;
+      });
+      if (listEl) listEl.scrollTop = 0;
+      tick();
+    }
+    // The change column: percent or units of the price. Only a repaint of the rows
+    // from the quotes already at hand — no request, no new rows
+    const units = () => unitsOf(slice());
+    function setUnits(u) {
+      if (units() === u) return;
+      const next = { ...slice() };
+      if (u === 'abs') next.units = 'abs';
+      else delete next.units;
+      ctx.store.set(normWatchlist(next, { okRef: C.okRef }));
+      paintUnits();
+      for (const ref of rows.keys()) paintQuote(ref);
     }
 
     // ---------------------------------------------------------------- panel
@@ -266,6 +459,10 @@ export default {
     let titleEl = null;
     let listEl = null;
     let footEl = null;
+    let tabAll = null;
+    let tabFav = null;
+    let unitBtns = null;
+    let shown = []; // viewEntries() of the rows on screen, index = row index
     let rowEls = [];
     let focusI = -1;
     let destroyed = false;
@@ -301,13 +498,35 @@ export default {
       head.insertBefore(menuBtn, close);
       head.insertBefore(addBtn, close);
       menuBtn.addEventListener('click', () => listMenu(menuBtn));
-      // The same search box that changes the symbol of a chart: here the pick goes to the list
-      addBtn.addEventListener('click', () => ui.searchSymbol(addBtn, (ref) => addRef(ref)));
-      listEl = ui.el('div', 'fc-watchlist-list');
+      // The same search box that changes the symbol of a chart: here the pick goes to the list (or to the favorites on their tab)
+      addBtn.addEventListener('click', () => ui.searchSymbol(addBtn, (ref) => (view() === 'fav' ? setFav(ref, true) : addRef(ref))));
+      // The tabs are always there (fixed height): switching does not move the list
+      const tabs = ui.el('div', 'fc-watchlist-tabs');
+      tabs.setAttribute('role', 'tablist');
+      const tab = (v) => {
+        const b = ui.btn('fc-watchlist-tab', '');
+        b.setAttribute('role', 'tab');
+        b.addEventListener('click', () => setView(v));
+        tabs.appendChild(b);
+        return b;
+      };
+      tabAll = tab('all');
+      tabFav = tab('fav');
+      // "%" / plus-minus sign: the change column of every list and tab
+      const unitBox = ui.el('div', 'fc-watchlist-units');
+      unitBox.setAttribute('role', 'group');
+      unitBox.setAttribute('aria-label', T('Change for the day'));
+      unitBtns = { pct: ui.btn('fc-watchlist-unit', '%', T('Change in percent')), abs: ui.btn('fc-watchlist-unit', '\u00b1', T('Change in price units')) };
+      for (const [u, b] of Object.entries(unitBtns)) {
+        b.addEventListener('click', () => setUnits(u));
+        unitBox.appendChild(b);
+      }
+      tabs.appendChild(unitBox);
+      listEl = ui.el('div', `fc-watchlist-list${logoOf ? ' fc-watchlist-logos' : ''}`);
       listEl.setAttribute('role', 'listbox');
       listEl.setAttribute('aria-label', T('Watchlist'));
       footEl = ui.el('div', 'fc-watchlist-foot');
-      panel.box.append(listEl, footEl);
+      panel.box.append(tabs, listEl, footEl);
       listEl.addEventListener('keydown', onKeys);
       listEl.addEventListener('pointerdown', dragStart);
       listEl.addEventListener('pointermove', dragMove);
@@ -355,16 +574,24 @@ export default {
       rows.clear();
       rowEls = [];
       const activeRef = ctx.active()?.st.ref;
-      if (!(focusI < list.items.length)) focusI = -1;
-      const tabAt = focusI >= 0 ? focusI : Math.max(0, list.items.indexOf(activeRef));
-      list.items.forEach((item, i) => {
-        const row = typeof item === 'string' ? symbolRow(item, i, activeRef) : sectionRow(item, i);
+      const v = view();
+      const fav = favs();
+      paintTabs(v, fav.length);
+      paintUnits();
+      shown = viewEntries(list.items, fav, v);
+      const starred = new Set(fav);
+      if (!(focusI < shown.length)) focusI = -1;
+      const tabAt = focusI >= 0 ? focusI : Math.max(0, shown.findIndex((e) => e.item === activeRef));
+      shown.forEach((e, i) => {
+        const row = typeof e.item === 'string' ? symbolRow(e.item, i, activeRef, starred.has(e.item)) : sectionRow(e.item, i);
+        // the line under the starred symbols at the top of the list
+        if (v === 'all' && e.block === 'fav' && shown[i + 1] && shown[i + 1].block !== 'fav') row.classList.add('fc-watchlist-favend');
         row.tabIndex = i === tabAt ? 0 : -1;
         row.addEventListener('focus', () => (focusI = i));
         rowEls.push(row);
         listEl.appendChild(row);
       });
-      if (!list.items.length) listEl.appendChild(ui.el('div', 'fc-watchlist-empty', ui.esc(T('The list is empty'))));
+      if (!shown.length) listEl.appendChild(ui.el('div', 'fc-watchlist-empty', ui.esc(v === 'fav' ? T('No favorites yet: tap the star next to a symbol') : T('The list is empty'))));
       listEl.scrollTop = top;
       footKey = null;
       renderFoot();
@@ -376,26 +603,102 @@ export default {
       more.addEventListener('click', () => itemMenu(more, i));
       return more;
     }
-    function symbolRow(ref, i, activeRef) {
+    function paintTabs(v, n) {
+      tabAll.innerHTML = `<span>${ui.esc(T('All'))}</span>`;
+      tabFav.innerHTML = `${ui.icons.star}<span>${ui.esc(T('Favorites'))}</span>${n ? `<em>${n}</em>` : ''}`;
+      for (const [b, k] of [[tabAll, 'all'], [tabFav, 'fav']]) {
+        b.classList.toggle('on', v === k);
+        b.setAttribute('aria-selected', v === k ? 'true' : 'false');
+      }
+    }
+    function paintUnits() {
+      if (!unitBtns) return;
+      const u = units();
+      for (const [k, b] of Object.entries(unitBtns)) {
+        b.classList.toggle('on', u === k);
+        b.setAttribute('aria-pressed', u === k ? 'true' : 'false');
+      }
+    }
+    // Row cells, in this order: ticker, price, name, change, star, [logo], menu.
+    // The grid puts the star (and the logo) at the start of the row.
+    function symbolRow(ref, i, activeRef, starred) {
       const on = ref === activeRef;
       const row = ui.el('div', `fc-watchlist-row${on ? ' on' : ''}`);
       row.setAttribute('role', 'option');
       row.setAttribute('aria-selected', on ? 'true' : 'false');
       const sym = ui.el('b', '', ui.esc(symOf(ref)));
-      const name = ui.el('span', '', ui.esc(nameOf(ref)));
+      const name = ui.el('span', 'fc-watchlist-name', ui.esc(nameOf(ref)));
       const px = ui.el('i', 'fc-watchlist-px');
       px.title = T('Last price');
       const pct = ui.el('em', 'fc-watchlist-pct');
-      pct.title = T('Change for the day');
+      pct.title = units() === 'abs' ? T('Change for the day in price units') : T('Change for the day');
+      const star = ui.btn(`fc-watchlist-star${starred ? ' on' : ''}`, ui.icons.star, starred ? T('Remove from favorites') : T('Add to favorites'));
+      star.setAttribute('aria-pressed', starred ? 'true' : 'false');
+      star.addEventListener('click', () => setFav(ref, !starred));
       const more = moreButton(i);
-      row.append(sym, px, name, pct, more);
+      row.append(sym, px, name, pct, star);
+      if (logoOf) row.append(logoEl(ref));
+      row.append(more);
       row.addEventListener('click', (e) => {
-        if (more.contains(e.target) || dragged) return;
+        if (more.contains(e.target) || star.contains(e.target) || dragged) return;
         focusI = i;
         pick(ref);
       });
       rows.set(ref, { row, sym, name, px, pct });
       return row;
+    }
+    // The logo of a row: a badge with the first letter at once, the image over it
+    // once it has loaded. The host's "no logo" answer (a 1×1 picture) and a failed
+    // image leave the badge and are not asked again; the image (loaded or still
+    // loading) is reused by the next render, so a change of the list neither blinks
+    // nor asks again.
+    const logoImgs = new Map(); // ref → <img>
+    const logoOk = new Set(); // refs whose image has loaded
+    const noLogo = new Set();
+    function logoEl(ref) {
+      const box = ui.el('span', 'fc-watchlist-logo');
+      box.setAttribute('aria-hidden', 'true');
+      box.textContent = isExprRef(ref) ? '=' : (String(symOf(ref)).match(/[\p{L}\p{N}]/u)?.[0] || '\u2022').toUpperCase();
+      const known = logoImgs.get(ref);
+      if (known) {
+        box.classList.toggle('fc-watchlist-img', logoOk.has(ref));
+        box.appendChild(known);
+        return box;
+      }
+      if (noLogo.has(ref)) return box;
+      let url = '';
+      try {
+        url = String(logoOf(ref) || '');
+      } catch {
+        url = '';
+      }
+      if (!url) {
+        noLogo.add(ref);
+        return box;
+      }
+      const img = document.createElement('img');
+      img.alt = '';
+      img.width = 20;
+      img.height = 20;
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      // the image may sit in the box of a later render by now: its parent, not `box`
+      const drop = () => {
+        noLogo.add(ref);
+        logoImgs.delete(ref);
+        img.parentNode?.classList.remove('fc-watchlist-img');
+        img.remove();
+      };
+      img.addEventListener('load', () => {
+        if (!(img.naturalWidth > 1)) return drop();
+        logoOk.add(ref);
+        img.parentNode?.classList.add('fc-watchlist-img');
+      });
+      img.addEventListener('error', drop);
+      logoImgs.set(ref, img);
+      img.src = url;
+      box.appendChild(img);
+      return box;
     }
     function sectionRow(item, i) {
       const row = ui.el('div', 'fc-watchlist-sec');
@@ -416,25 +719,29 @@ export default {
     }
     function renderFoot() {
       if (!panel) return;
-      const list = cur();
+      // On the favorites tab the offer and the cap are those of the favorites
+      const fv = view() === 'fav';
+      const refs = fv ? favs() : refsOf(cur().items);
+      const cap = fv ? WATCHLIST_LIMITS.fav : WATCHLIST_LIMITS.items;
       const ref = ctx.active()?.st.ref || '';
-      const full = refsOf(list.items).length >= WATCHLIST_LIMITS.items;
-      const late = refsOf(list.items).some((r) => quotes.get(r)?.delayed);
-      const offer = ref && !list.items.includes(ref) ? ref : '';
+      const full = refs.length >= cap;
+      const late = refs.some((r) => quotes.get(r)?.delayed);
+      const offer = ref && !refs.includes(ref) ? ref : '';
       const past = replaying();
-      const key = JSON.stringify([offer, offer && symOf(offer), full, late, notice, past]);
+      const key = JSON.stringify([fv, offer, offer && symOf(offer), full, late, notice, past]);
       if (key === footKey) return;
       footKey = key;
       footEl.textContent = '';
       if (past) footEl.appendChild(ui.el('div', 'fc-watchlist-note fc-watchlist-now', ui.esc(T('Replay is on: the prices in the list are current'))));
       if (offer) {
-        const add = ui.btn('fc-watchlist-add', `${ui.icons.plus}<span>${ui.esc(T('Add to the list'))}: <b>${ui.esc(symOf(offer))}</b></span>`, T('Add to the list'));
+        const label = fv ? T('Add to favorites') : T('Add to the list');
+        const add = ui.btn('fc-watchlist-add', `${fv ? ui.icons.star : ui.icons.plus}<span>${ui.esc(label)}: <b>${ui.esc(symOf(offer))}</b></span>`, label);
         add.disabled = full;
-        add.addEventListener('click', () => addRef(offer));
+        add.addEventListener('click', () => (fv ? setFav(offer, true) : addRef(offer)));
         footEl.appendChild(add);
       }
       if (notice) footEl.appendChild(ui.el('div', 'fc-watchlist-note', ui.esc(notice)));
-      else if (full) footEl.appendChild(ui.el('div', 'fc-watchlist-note', `${ui.esc(T('The list is full'))}: ${WATCHLIST_LIMITS.items}`));
+      else if (full) footEl.appendChild(ui.el('div', 'fc-watchlist-note', `${ui.esc(fv ? T('Favorites are full') : T('The list is full'))}: ${cap}`));
       if (late) footEl.appendChild(ui.el('div', 'fc-watchlist-note', `* ${ui.esc(T('Delayed quote'))}`));
     }
     function say(text) {
@@ -474,7 +781,7 @@ export default {
       const got = withRef(cur().items, ref, C.okRef);
       if (got.why === 'full') say(`${T('The list is full')}: ${WATCHLIST_LIMITS.items}`);
       // already in the list: show where
-      else if (got.why === 'dup' && panel?.shown) focusRow(cur().items.indexOf(ref));
+      else if (got.why === 'dup' && panel?.shown && shown.some((e) => e.item === ref)) focusRow(shown.findIndex((e) => e.item === ref));
       if (got.why) return false;
       update((next, list) => (list.items = got.items));
       if (panel?.shown) {
@@ -483,16 +790,41 @@ export default {
       }
       return true;
     }
-    function removeAt(i) {
-      if (!(i >= 0 && i < cur().items.length)) return;
-      update((next, list) => list.items.splice(i, 1));
-      if (rowEls.length) focusRow(Math.min(i, rowEls.length - 1));
+    // `li` — index in the items of the current list
+    function removeAt(li) {
+      if (!(li >= 0 && li < cur().items.length)) return;
+      const at = shown.findIndex((e) => e.li === li);
+      update((next, list) => list.items.splice(li, 1));
+      if (rowEls.length && at >= 0) focusRow(Math.min(at, rowEls.length - 1));
     }
-    function move(from, to) {
-      const n = cur().items.length;
-      if (!(from >= 0 && from < n) || to < 0 || to >= n || to === from) return;
-      update((next, list) => (list.items = moveItem(list.items, from, to)));
-      focusRow(to);
+    // A row on screen: on the favorites tab "remove" takes the star off, on the list it removes the item
+    function removeRow(i) {
+      const e = shown[i];
+      if (!e) return;
+      if (view() === 'fav') {
+        setFav(e.item, false);
+        if (rowEls.length) focusRow(Math.min(i, rowEls.length - 1));
+      } else removeAt(e.li);
+    }
+    // Row `i` takes the place of row `j` (both on screen, in the same block): the
+    // starred block reorders the favorites, the rest reorders the list
+    function moveTo(i, j) {
+      const a = shown[i];
+      const b = shown[j];
+      if (!a || !b || i === j || a.block !== b.block) return;
+      if (a.block === 'fav') {
+        patch((next) => (next.fav = moveItem(next.fav, a.fi, b.fi)));
+        ctx.emit('watchlist:fav', favs().slice());
+      } else update((next, list) => (list.items = moveItem(list.items, a.li, b.li)));
+      focusRow(j);
+    }
+    // First and last row index of the block of row `i`
+    function blockOf(i) {
+      let lo = i;
+      let hi = i;
+      while (shown[lo - 1] && shown[lo - 1].block === shown[i].block) lo--;
+      while (shown[hi + 1] && shown[hi + 1].block === shown[i].block) hi++;
+      return [lo, hi];
     }
     function listMenu(anchor) {
       ui.openPop(anchor, 'fc-menu', (p) => {
@@ -521,7 +853,9 @@ export default {
     }
     function itemMenu(anchor, i) {
       ui.openPop(anchor, 'fc-menu', (p) => {
-        const items = cur().items;
+        const e = shown[i];
+        if (!e) return;
+        const near = (k) => Boolean(shown[k]) && shown[k].block === e.block;
         const item = (label, fn, off = false) => {
           const b = ui.btn('fc-mi', ui.esc(label));
           b.disabled = off;
@@ -531,16 +865,19 @@ export default {
           });
           p.appendChild(b);
         };
-        if (isSection(items[i])) item(T('Rename'), () => renameSection(i));
-        item(T('Move up'), () => move(i, i - 1), i === 0);
-        item(T('Move down'), () => move(i, i + 1), i === items.length - 1);
-        item(T('Remove'), () => removeAt(i));
+        if (isSection(e.item)) item(T('Rename'), () => renameSection(e.li));
+        item(T('Move up'), () => moveTo(i, i - 1), !near(i - 1));
+        item(T('Move down'), () => moveTo(i, i + 1), !near(i + 1));
+        item(view() === 'fav' ? T('Remove from favorites') : T('Remove'), () => removeRow(i));
       });
     }
     function switchTo(k) {
-      if (k === curIndex()) return;
+      if (k === curIndex() && view() === 'all') return;
       focusI = -1;
-      update((next) => (next.cur = k));
+      update((next) => {
+        next.cur = k;
+        delete next.view;
+      });
       if (listEl) listEl.scrollTop = 0;
       tick();
     }
@@ -552,6 +889,7 @@ export default {
       update((next) => {
         next.lists.push({ name, items: [] });
         next.cur = next.lists.length - 1;
+        delete next.view;
       });
     }
     function renameList() {
@@ -571,7 +909,10 @@ export default {
     function addSection() {
       const h = prompt(T('Section name'), '');
       if (!h || !h.trim()) return;
-      update((next, list) => list.items.push({ h }));
+      update((next, list) => {
+        list.items.push({ h });
+        delete next.view;
+      });
       rowEls[rowEls.length - 1]?.scrollIntoView({ block: 'nearest' });
     }
     function renameSection(i) {
@@ -598,7 +939,12 @@ export default {
         items = got.items;
         full = full || got.why === 'full';
       }
-      if (items !== cur().items) update((next, list) => (list.items = items));
+      if (items !== cur().items || view() === 'fav') {
+        update((next, list) => {
+          list.items = items;
+          delete next.view;
+        });
+      }
       if (full) say(`${T('The list is full')}: ${WATCHLIST_LIMITS.items}`);
       tick();
     }
@@ -610,7 +956,7 @@ export default {
     // terminal (Delete for a drawing, undo) do not fire as well.
     function onKeys(e) {
       if (e.ctrlKey || e.metaKey) return;
-      const items = cur().items;
+      const items = shown.map((x) => x.item);
       const take = () => {
         e.preventDefault();
         e.stopPropagation();
@@ -619,7 +965,7 @@ export default {
         const dir = e.key === 'ArrowDown' ? 1 : -1;
         take();
         if (e.altKey) {
-          move(focusI, focusI + dir);
+          moveTo(focusI, focusI + dir);
           return;
         }
         // nothing focused yet: start from the symbol on the active chart
@@ -635,7 +981,7 @@ export default {
         pick(items[focusI]);
       } else if (e.key === 'Delete' && focusI >= 0) {
         take();
-        removeAt(focusI);
+        removeRow(focusI);
       }
     }
 
@@ -672,6 +1018,9 @@ export default {
           break;
         }
       }
+      // a row stays in its block: the starred ones among the starred, the rest below them
+      const [lo, hi] = blockOf(drag.i);
+      to = Math.max(lo, Math.min(hi + 1, to));
       drag.to = to;
       dropMark(to);
     }
@@ -686,7 +1035,7 @@ export default {
       dragged = true;
       setTimeout(() => (dragged = false), 0);
       const to = d.to > d.i ? d.to - 1 : d.to;
-      if (d.to >= 0) move(d.i, to);
+      if (d.to >= 0) moveTo(d.i, to);
     }
 
     // ---------------------------------------------------------------- names and quotes
@@ -725,11 +1074,14 @@ export default {
       const x = rows.get(ref);
       if (!x) return;
       const q = quotes.get(ref);
-      const dir = dirOf(q?.changePct);
+      // Percent or units of the price (changeCell); an expression without a meaningful percent — its own units
+      const u = units();
+      const { text, dir } = changeCell(q, { units: u, expr: isExprRef(ref), lang: ctx.lang });
       x.px.textContent = q ? fmtPrice(q.price, ctx.lang) : '';
       x.px.classList.toggle('fc-watchlist-late', Boolean(q?.delayed));
       x.px.title = q?.delayed ? T('Delayed quote') : T('Last price');
-      x.pct.textContent = q ? fmtPct(q.changePct, ctx.lang) : '';
+      x.pct.textContent = text;
+      x.pct.title = u === 'abs' ? T('Change for the day in price units') : T('Change for the day');
       x.pct.classList.toggle('fc-watchlist-up', dir === 'up');
       x.pct.classList.toggle('fc-watchlist-down', dir === 'down');
     }
@@ -742,7 +1094,8 @@ export default {
       if (!panel?.shown || document.hidden || destroyed) return;
       lastTick = Date.now();
       const my = ++seq;
-      const refs = refsOf(cur().items);
+      // the symbols of the tab on screen: the list or the favorites
+      const refs = view() === 'fav' ? favs().slice() : refsOf(cur().items);
       if (!refs.length) return;
       let got = null;
       if (provider) {
@@ -791,7 +1144,7 @@ export default {
     }
     function setFromBars(ref, bars) {
       if (destroyed || quotes.get(ref)?.src === 'host') return;
-      const q = quoteOfBars(bars);
+      const q = quoteOfBars(bars, { expr: isExprRef(ref) });
       if (!q) return;
       quotes.set(ref, { ...q, src: 'bars' });
       paintQuote(ref);
@@ -854,6 +1207,12 @@ export default {
         remove: (ref) => removeAt(cur().items.indexOf(ref)),
         quotes: () => Object.fromEntries([...quotes].map(([ref, q]) => [ref, { ...q }])),
         refresh: () => tick(),
+        favorites: () => favs().slice(),
+        favorite: (ref, on) => setFav(ref, on),
+        units: (u) => {
+          if (u === 'pct' || u === 'abs') setUnits(u);
+          return units();
+        },
       },
     });
     if (wantOpen()) show(true, { remember: false });

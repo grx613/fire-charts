@@ -1,6 +1,9 @@
 // Translations of the phrases of features/share.js (the English phrase is the key).
 export default {
   ru: {
+    'Whole tab': 'Вся вкладка',
+    'The link and the picture carry every chart of this tab and its layout': 'В ссылке и на картинке — все графики вкладки и их раскладка',
+    'The whole tab does not fit in a link: it opens this chart only.': 'Вся вкладка в ссылку не помещается: ссылка откроет только этот график.',
     'Share': 'Поделиться',
     'Share via…': 'Отправить через…',
     'Copy link': 'Скопировать ссылку',
@@ -17,6 +20,9 @@ export default {
     'Ready — tap the button once more': 'Готово — нажмите кнопку ещё раз',
   },
   es: {
+    'Whole tab': 'Toda la pestaña',
+    'The link and the picture carry every chart of this tab and its layout': 'El enlace y la imagen llevan todos los gráficos de la pestaña y su disposición',
+    'The whole tab does not fit in a link: it opens this chart only.': 'La pestaña entera no cabe en un enlace: abrirá solo este gráfico.',
     'Share': 'Compartir',
     'Share via…': 'Enviar con…',
     'Copy link': 'Copiar enlace',
@@ -33,6 +39,9 @@ export default {
     'Ready — tap the button once more': 'Listo: toca el botón otra vez',
   },
   fr: {
+    'Whole tab': 'Onglet entier',
+    'The link and the picture carry every chart of this tab and its layout': 'Le lien et l’image portent tous les graphiques de l’onglet et leur disposition',
+    'The whole tab does not fit in a link: it opens this chart only.': 'L’onglet entier ne tient pas dans un lien : il n’ouvrira que ce graphique.',
     'Share': 'Partager',
     'Share via…': 'Envoyer via…',
     'Copy link': 'Copier le lien',

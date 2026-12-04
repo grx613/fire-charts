@@ -20,10 +20,10 @@ const bar = (i, o, h, l, c, v = 100) => ({ timestamp: Date.UTC(2026, 0, 1) + i *
 const B = [[10, 12, 9, 11, 100], [11, 13, 10, 12, 200], [12, 15, 11, 14, 300], [14, 14, 10, 10, 400], [10, 13, 9, 12, 500], [12, 16, 12, 15, 600], [15, 17, 13, 14, 300], [14, 15, 11, 12, 200]].map((x, i) => bar(i, ...x));
 const flat = (prices) => prices.map((p, i) => bar(i, p, p, p, p));
 
-test('a hundred built-in indicators: every one in one section, with a title, a description and settings', () => {
+test('107 built-in indicators: every one in one section, with a title, a description and settings', () => {
   const all = Object.values(INDICATOR_GROUPS).flat();
-  assert.equal(all.length, 100);
-  assert.equal(new Set(all).size, 100);
+  assert.equal(all.length, 107);
+  assert.equal(new Set(all).size, 107);
   assert.deepEqual([...Object.keys(ENGINE_INDICATORS), ...EXTRA_INDICATORS.map((x) => x.name), ...PACK_INDICATORS.map((x) => x.name)].sort(), [...all].sort());
   assert.deepEqual(Object.keys(INDICATOR_INPUTS).sort(), [...all].sort());
   for (const lang of ['en', 'ru', 'es', 'fr']) {

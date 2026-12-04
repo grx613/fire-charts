@@ -1,0 +1,36 @@
+// Translations of the phrases of features/fibtools.js (the English phrase is the key).
+export default {
+  ru: {
+    'Time': 'Время',
+    'Fans and arcs': 'Веера и дуги',
+    'Fibonacci time zones': 'Временные зоны Фибоначчи',
+    'Trend-based Fibonacci time': 'Время Фибоначчи по тренду',
+    'Fibonacci speed resistance fan': 'Веер Фибоначчи',
+    'Fibonacci speed resistance arcs': 'Дуги Фибоначчи',
+    'Fibonacci circles': 'Окружности Фибоначчи',
+    'Fibonacci spiral': 'Спираль Фибоначчи',
+    'Fibonacci wedge': 'Клин Фибоначчи',
+  },
+  es: {
+    'Time': 'Tiempo',
+    'Fans and arcs': 'Abanicos y arcos',
+    'Fibonacci time zones': 'Zonas temporales de Fibonacci',
+    'Trend-based Fibonacci time': 'Tiempo de Fibonacci según tendencia',
+    'Fibonacci speed resistance fan': 'Abanico de Fibonacci',
+    'Fibonacci speed resistance arcs': 'Arcos de Fibonacci',
+    'Fibonacci circles': 'Círculos de Fibonacci',
+    'Fibonacci spiral': 'Espiral de Fibonacci',
+    'Fibonacci wedge': 'Cuña de Fibonacci',
+  },
+  fr: {
+    'Time': 'Temps',
+    'Fans and arcs': 'Éventails et arcs',
+    'Fibonacci time zones': 'Zones temporelles de Fibonacci',
+    'Trend-based Fibonacci time': 'Temps de Fibonacci selon la tendance',
+    'Fibonacci speed resistance fan': 'Éventail de Fibonacci',
+    'Fibonacci speed resistance arcs': 'Arcs de Fibonacci',
+    'Fibonacci circles': 'Cercles de Fibonacci',
+    'Fibonacci spiral': 'Spirale de Fibonacci',
+    'Fibonacci wedge': 'Coin de Fibonacci',
+  },
+};

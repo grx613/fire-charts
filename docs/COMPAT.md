@@ -161,6 +161,19 @@ compile time).
   exchange's own hours come with the `session` run option: `hours` (regular) and
   `extended`, in the same notation; `session.regular` / `session.extended` stand
   for them. Holidays are not in a session string.
+- **Holidays and short days** come with the exchange's hours, as a datafeed gives
+  the holidays and the corrections of a session: `session.off` — the dates the
+  exchange does not trade (`["2026-11-26", …]`, by its own calendar), and
+  `session.early` — a date → the close of the regular session that day
+  (`{ "2026-11-27": "1300" }`). The exchange's own sessions (regular, extended and
+  the chart's, `session.regular` / `session.extended`) then know them: a weekly bar
+  of a week with a Friday holiday closes on Thursday, a daily bar of a short day
+  and its last intraday bar close at 13:00 (`time_close`, `time_close("D")`,
+  `session.islastbar`), a moment after the early close is outside the session, a
+  bar ahead (`bars_back < 0`) skips the holiday. A session string the script
+  writes itself knows none of them (as in the language), and a bar the datafeed
+  has on a holiday is still inside its session. Without these fields everything
+  goes by the session string alone.
 - **The time of a bar.** Hosts stamp daily, weekly and monthly bars with 00:00 UTC
   of the trading day. The language sees the moment the trading day opens on the
   exchange, so `time` of such a bar is that moment: 09:30 New York (14:30 UTC in
@@ -449,7 +462,16 @@ expressions depend on (a declaration or a change of a name they read, a change o
 an array, a map or an object through it, and what the functions they call read
 and change). On every bar of the context the expression of each place that asked
 for it is worked out once — also on a bar where the script does not reach the
-call (a request inside `if barstate.islast`). The values are put on the candles
+call (a request inside `if barstate.islast`). A statement that is there only
+because it holds a call — the loop of a scanner over a list of 40 symbols with a
+request inside, the table it fills — is left out of the context when the
+expression can be worked out without it: it reads no name local to the place (a
+parameter of the function, the variable of the loop, a name declared in a block),
+changes no name of the script, asks for no other data inside, every name it reads
+is set by statements before that one, and the functions on the way to the place
+are not methods. The context of such a scanner runs the indicator once per bar,
+not the loop forty times (a scanner of the open corpus: 459 → 66 million units of
+work on 1259 daily bars; the values are the same). The values are put on the candles
 of the chart by the rules of `alignIndex()` of `src/script-data.js`, on the opens
 and closes of the bars as the language sees them (see [Time and
 sessions](#time-and-sessions): a day of a NYSE stock opens at 9:30 and closes at
@@ -494,8 +516,14 @@ formula language (`src/script-data.js`; a pair not loaded yet — `E_DATA_WAIT`,
 `{ error }` — `E_DATA_MISSING`, `E_DATA_NO_INTERVAL`, `E_DATA_TOO_MANY`,
 `E_DATA_FAILED`). The symbol is passed as the script writes it (`"NASDAQ:AAPL"`,
 `"BINANCE:BTCUSDT"`, `"CME_MINI:ES1!"`): the datafeed's `resolveSymbol()` turns it
-into its own one or answers that there is none. `ignore_invalid_symbol = true`
-gives `na` instead of the error. A script may read up to 40 pairs (as the
+into its own one or answers that there is none. Exchange futures contracts too:
+`"MOEX:SiH2027"` (product, month letter, four-digit year), `"MOEX:SIH27"`,
+`"MOEX:SIH7"` (the exchange's own code, one digit of the year) and continuous
+`"MOEX:SI1!"` reach `resolveSymbol()` as written; the datafeed maps the full and
+the short code to the same contract and answers `null` for a contract it does not
+have (a year of another decade included), so the script stops with
+`E_DATA_MISSING` ("There is no symbol MOEX:SiH2017") instead of reading another
+contract. `ignore_invalid_symbol = true` gives `na` instead of the error. A script may read up to 40 pairs (as the
 language allows; `E_DATA_LIMIT`), the host may have a cap of its own on a chart.
 
 **Symbols.** `syminfo.tickerid` is the chart's symbol as the datafeed names it
@@ -563,14 +591,19 @@ points (`label.new(point, …)`, `line.new(first_point, second_point, …)`,
   under the pointer), `text_font_family = font.family_monospace` and
   `text_formatting` (bold, italic) are kept. The text is drawn as it is: numbers
   in it are already formatted by the script (`str.tostring(x, format.mintick)`).
-  `force_overlay` is accepted; the object is drawn in the indicator's pane.
+  `force_overlay` is accepted; the object is drawn in the indicator's pane (not on
+  the price pane, as in the language: an indicator of its own pane draws in it).
+  `label.style_text_outline` — the text alone, outlined with the `color` of the
+  label (`outline: true` in the output); the letters are `textcolor`, or dark or
+  white by the outline when it is not given.
 
 | Style | Drawn as |
 |---|---|
 | `label.style_label_down` (default), `_up`, `_left`, `_right` | a plate above, below, to the right, to the left of the point, its pointer at the point |
 | `label.style_label_lower_left`, `_lower_right`, `_upper_left`, `_upper_right` | a plate with that corner at the point |
 | `label.style_label_center` | a plate centered on the point |
-| `label.style_none`, `label.style_text_outline` | the text alone, centered on the point |
+| `label.style_none` | the text alone, centered on the point |
+| `label.style_text_outline` | the text alone, centered on the point, outlined with the color of the label |
 | `label.style_triangleup`, `_triangledown`, `_arrowup`, `_arrowdown`, `_circle`, `_square`, `_diamond`, `_cross`, `_xcross`, `_flag` | the mark at the point and the text beside it |
 | `line.style_solid`, `_dotted`, `_dashed` | the dash of the line |
 | `line.style_arrow_left`, `_arrow_right`, `_arrow_both` | a solid line with an arrow at its start, its end, both |
@@ -631,6 +664,9 @@ shows its last state.
   sets the whole cell anew (left out — the default: black text in the middle,
   `size.normal`, no background). `width` and `height` — percent of the pane, 0 —
   by the text; a text of several lines (`"a\nb"`) — one line under another.
+  `tooltip` — a hint shown when the pointer is over the cell (a tap shows it
+  too), as at a label: `tooltip` of the cell in the output, its place goes to
+  `env.tips` of the painter.
 - `cell_set_text`, `_bgcolor`, `_text_color`, `_text_halign`, `_text_valign`,
   `_text_size`, `_width`, `_height`, `_tooltip`, `_text_font_family`,
   `_text_formatting` change one property; a cell not set yet is made with the

@@ -782,6 +782,49 @@ export const exampleTitles = (T) => [
   ['breakoutStrategy', T('Strategy: channel breakout')],
   ['rsiStrategy', T('Strategy: RSI reversal')],
 ];
+/**
+ * Texts of the examples a person reads on the chart and in the editor: the
+ * titles, the names of inputs, lines and marks, the texts of alerts — the English
+ * phrase and its translation by `T`. The examples are written in English
+ * (EXAMPLES — the same texts as in docs/SCRIPT.md); exampleSource(key, T) puts
+ * these phrases in the language of `T`. Colors, styles, symbols and intervals in
+ * quotes are code and stay as they are — they are never in this list.
+ */
+export const examplePhrases = (T) => ({
+  'Bollinger Bands': T('Bollinger Bands'), 'MA cross': T('MA cross'), 'MA cross alerts': T('MA cross alerts'), 'RSI labels': T('RSI labels'), 'MA cloud': T('MA cloud'),
+  'Trend background': T('Trend background'), 'Relative strength': T('Relative strength'), 'Daily levels': T('Daily levels'), 'MA cross strategy': T('MA cross strategy'),
+  'Channel breakout': T('Channel breakout'), 'RSI reversal': T('RSI reversal'), 'Fast': T('Fast'), 'Slow': T('Slow'), 'Signal': T('Signal'), 'Histogram': T('Histogram'),
+  'Length': T('Length'), 'Deviation': T('Deviation'), 'Basis': T('Basis'), 'Upper': T('Upper'), 'Lower': T('Lower'), 'Buy': T('Buy'), 'Sell': T('Sell'), 'Overbought': T('Overbought'),
+  'Oversold': T('Oversold'), 'Channel': T('Channel'), 'Breakout': T('Breakout'), 'Breakdown': T('Breakdown'), 'Trend': T('Trend'), 'Big move, %': T('Big move, %'),
+  'Candles': T('Candles'), 'Ahead of the index, %': T('Ahead of the index, %'), 'Days': T('Days'), 'Daily average': T('Daily average'), 'High of the last day': T('High of the last day'),
+  'Low of the last day': T('Low of the last day'), 'Stop, %': T('Stop, %'), 'Entry channel': T('Entry channel'), 'Exit channel': T('Exit channel'), 'Buy above': T('Buy above'),
+  'Sell below': T('Sell below'), 'Fast EMA crossed above the slow one at {value}': T('Fast EMA crossed above the slow one at {value}'), 'Fast EMA crossed below the slow one at {value}': T('Fast EMA crossed below the slow one at {value}'),
+});
+/** The English phrases of examplePhrases. */
+export const EXAMPLE_PHRASES = Object.keys(examplePhrases((s) => s));
+// A translation goes into a script only as a plain text in quotes: no quotes,
+// backslashes or line breaks, within the engine's limit, with the same {…}
+// places as the English phrase (the alerts' {value}); otherwise the English one stays
+const places = (s) => (s.match(/\{[^{}]*\}/g) || []).sort().join();
+const quotable = (text, phrase) => typeof text === 'string' && text.trim() !== '' && text.length <= LIMITS.string && !/["\\\n\r]/.test(text) && places(text) === places(phrase);
+/** `src` with every "phrase" of `words` ({ phrase: translation }) in quotes replaced by its translation. */
+export function translateQuoted(src, words) {
+  let out = String(src);
+  for (const [phrase, text] of Object.entries(words || {})) {
+    if (text !== phrase && quotable(text, phrase)) out = out.replaceAll(`"${phrase}"`, `"${text}"`);
+  }
+  return out;
+}
+// A translated example that would not compile is never shown: the English one is (checked once per text)
+const exampleOk = new Map();
+/** The example `key` with its titles and texts in the language of `T` ('' — no such example). */
+export function exampleSource(key, T) {
+  const src = Object.hasOwn(EXAMPLES, key) ? EXAMPLES[key] : '';
+  const out = src && typeof T === 'function' ? translateQuoted(src, examplePhrases(T)) : src;
+  if (out === src) return src;
+  if (!exampleOk.has(out)) exampleOk.set(out, compile(out).ok);
+  return exampleOk.get(out) ? out : src;
+}
 /** Characters the editor's field takes in the compatible mode (the engine's own limit, compat/errors.js). */
 export const COMPAT_TEXT_MAX = TEXT_LIMITS.compat;
 /** What a new Pine Script indicator starts from (the compatible mode, docs/COMPAT.md). */
@@ -789,6 +832,8 @@ export const COMPAT_STARTER = `//@version=6
 indicator("My indicator", overlay = true)
 len = input.int(20, "Length", minval = 1)
 plot(ta.sma(close, len), "SMA", color.orange)`;
+/** COMPAT_STARTER with the title and the input in the language of `T`: a plain text in quotes is the same in Pine Script. */
+export const compatStarter = (T) => translateQuoted(COMPAT_STARTER, { 'My indicator': T('My indicator'), 'Length': T('Length') });
 /**
  * The chart of a cell as the compatible engine reads it: the ticker and the
  * interval in the notation of the language ('15', '60', '1D', '1W', '1M', '30S').
@@ -817,9 +862,19 @@ export function chartInfo(st, info = null) {
     out.interval = m[2] === 's' ? `${n}S` : m[2] === 'm' ? `${n}` : m[2] === 'h' ? `${n * 60}` : m[2] === 'd' ? `${n}D` : m[2] === 'w' ? `${n}W` : `${n}M`;
   }
   const ses = info?.session;
-  if (ses && typeof ses === 'object' && typeof ses.tz === 'string') out.session = { tz: ses.tz, ...(typeof ses.hours === 'string' ? { hours: ses.hours } : {}), ...(typeof ses.extended === 'string' ? { extended: ses.extended } : {}) };
+  if (ses && typeof ses === 'object' && typeof ses.tz === 'string') {
+    out.session = { tz: ses.tz, ...(typeof ses.hours === 'string' ? { hours: ses.hours } : {}), ...(typeof ses.extended === 'string' ? { extended: ses.extended } : {}) };
+    // Days the exchange does not trade and short days (compat/lib/time.js, "Holidays and short days")
+    const off = Array.isArray(ses.off) ? ses.off.filter((d) => typeof d === 'string' && DAY_TEXT.test(d)).slice(0, SESSION_DAYS_MAX) : [];
+    if (off.length) out.session.off = off;
+    const early = ses.early && typeof ses.early === 'object' && !Array.isArray(ses.early) ? Object.entries(ses.early).filter(([d, t]) => DAY_TEXT.test(d) && typeof t === 'string' && HHMM.test(t)).slice(0, SESSION_DAYS_MAX) : [];
+    if (early.length) out.session.early = Object.fromEntries(early);
+  }
   return out;
 }
+const DAY_TEXT = /^\d{4}-\d{2}-\d{2}$/;
+const HHMM = /^\d{4}$/;
+const SESSION_DAYS_MAX = 1000;
 /** The language of a script for the editor: 'compat' (Pine Script) or 'formula' — only when the host turned the mode on. */
 export const languageOf = (src, compatOn) => (compatOn && detectLanguage(src) === 'compat' ? 'compat' : 'formula');
 /** What a new script starts from (the parameter is titled in English; starter(T) — in the user's language). */
@@ -912,6 +967,18 @@ const CSS = `
 .fc-scripts-chip:hover { border-color: var(--fc-accent); }
 .fc-scripts-sample { margin: 2px 8px 4px; padding: 6px 8px; border-radius: var(--fc-radius); background: color-mix(in srgb, var(--fc-text) 5%, transparent); font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace; white-space: pre; overflow-x: auto; }
 .fc-scripts-link { display: block; margin: 6px 8px; color: var(--fc-accent); }
+/* A narrow window (pinned to the right, or made narrow by its corner): a narrower list, and below 480 px
+   one view at a time, as on a phone — the list or the editor, with the arrow back to the list */
+.fc-pop.fc-dialog.fc-scripts { container: fc-scripts / inline-size; }
+@container fc-scripts (max-width: 640px) {
+  .fc-scripts-side { width: 190px; }
+}
+@container fc-scripts (max-width: 480px) {
+  .fc-scripts-side { flex: 1 1 auto; width: auto; border-right: 0; }
+  .fc-scripts-v-edit .fc-scripts-side, .fc-scripts-v-list .fc-scripts-ed { display: none; }
+  .fc-scripts-back { display: inline-flex; }
+  .fc-scripts-note { flex-basis: 100%; text-align: left; }
+}
 @media (max-width: 640px) {
   .fc-pop.fc-dialog.fc-scripts { position: fixed; left: 0; top: 0; z-index: 1001; transform: none; width: 100%; height: 100dvh; max-height: none; border: 0; border-radius: 0; --fc-scripts-lh: 22px; }
   .fc-scripts-side { flex: 1 1 auto; width: auto; border-right: 0; }
@@ -934,11 +1001,65 @@ export default {
     const { T, C, ui } = ctx;
     const docsUrl = typeof ctx.config.docs === 'string' && /^https?:\/\//.test(ctx.config.docs) ? ctx.config.docs : DOCS_URL;
     const compatDocsUrl = typeof ctx.config.compatDocs === 'string' && /^https?:\/\//.test(ctx.config.compatDocs) ? ctx.config.compatDocs : COMPAT_DOCS_URL;
+    // A question of the editor: in the window the editor is in — it may be a separate window of the browser (ui.openWindow, `popout`)
+    const ask = (text) => (view?.box?.ownerDocument?.defaultView || globalThis).confirm(text);
     const txt = (tag, cls, text) => {
       const n = ui.el(tag, cls);
       n.textContent = String(text ?? '');
       return n;
     };
+    // The field of one input() — in the editor under the text and in the settings window of the
+    // indicator (`fields` of the registration): `commit(value)` gets the new value, a number either way.
+    // A Pine Script input with a list (a text with options, a source, a number of a list) — a select of the choices;
+    // a switch (input.bool, 0 or 1) — a box; a color (input.color) — a color field, its transparency stays as in the script
+    function inputField(inp, current, commit) {
+      const label = ui.el('label', 'fc-scripts-param');
+      let now = current;
+      const put = (v) => {
+        now = v;
+        commit(v);
+      };
+      let box;
+      const list = Array.isArray(inp.choices) ? inp.choices.map((t, i) => [i, t]) : Array.isArray(inp.options) && inp.options.length ? inp.options.map((v) => [v, String(v)]) : null;
+      if (inp.kind === 'color') {
+        box = ui.el('input', 'fc-scripts-color');
+        box.type = 'color';
+        box.value = colorParamHex(current);
+        box.addEventListener('change', () => put(colorParamOf(box.value, now)));
+      } else if (list) {
+        box = ui.el('select', 'fc-ip fc-scripts-pick');
+        for (const [v, t] of list) {
+          const o = ui.el('option');
+          o.value = String(v);
+          o.textContent = t;
+          box.appendChild(o);
+        }
+        box.value = String(current);
+        box.addEventListener('change', () => put(Number(box.value)));
+      } else if (inp.kind === 'bool') {
+        box = ui.el('input', 'fc-scripts-check');
+        box.type = 'checkbox';
+        box.checked = current !== 0;
+        box.addEventListener('change', () => put(box.checked ? 1 : 0));
+      } else {
+        box = ui.el('input', 'fc-ip');
+        box.type = 'number';
+        if (inp.min !== null && inp.min !== undefined) box.min = String(inp.min);
+        if (inp.max !== null && inp.max !== undefined) box.max = String(inp.max);
+        box.step = inp.integer ? '1' : String(inp.step || 'any');
+        box.value = String(current);
+        box.addEventListener('change', () => {
+          let v = Number(box.value);
+          if (box.value === '' || !Number.isFinite(v)) v = inp.default;
+          if (inp.integer) v = Math.round(v);
+          v = Math.min(inp.max ?? Infinity, Math.max(inp.min ?? -Infinity, v));
+          box.value = String(v);
+          put(v);
+        });
+      }
+      label.append(txt('span', '', inp.title || inp.id), box);
+      return label;
+    }
     const ICON = {
       fx: ui.icon('<path d="M8.5 4.2c-1.700-.3-2.600.6-2.600 2.300v6.800c0 1.600-.700 2.500-2.200 2.300M3.600 9h4.500"/><path d="M11 9.500l5.500 6M16.500 9.500l-5.500 6"/>'),
       help: ui.icon('<circle cx="10" cy="10" r="7"/><path d="M7.800 7.900a2.300 2.300 0 1 1 3.300 2.100c-.700.400-1.100.800-1.100 1.600"/>', ui.dot(10, 14.200)),
@@ -1180,6 +1301,8 @@ export default {
         for (const r of list) if (!isSelf(r, cell) && !keys.includes(r.key)) keys.push(r.key);
       };
       for (const x of cell.st.inds) {
+        // A hidden indicator is not counted (the core gave it an empty calculation): it gets its own when shown again
+        if (x.h === 1) continue;
         const item = byId(scriptIdOf(x.n));
         const script = item ? compileOf(item) : null;
         if (script?.ok) add(requestsOf(script, paramsOf(script.inputs, x.p), cell));
@@ -1227,6 +1350,9 @@ export default {
     // So does a Pine Script one: syminfo.* and timeframe.* of the language are those of its chart
     function bind(cell) {
       for (const x of cell.st.inds) {
+        // A hidden indicator keeps the empty calculation the core gave it; shown again, the core re-creates
+        // the indicators and 'cell:indicators' brings it here with its own
+        if (x.h === 1) continue;
         const item = byId(scriptIdOf(x.n));
         const script = item ? compileOf(item) : null;
         if (script?.ok && (script.language === 'compat' || needsData(script, paramsOf(script.inputs, x.p), cell))) cell.chart.overrideIndicator({ name: x.n, calc: calcOf(item, cell) });
@@ -1280,6 +1406,22 @@ export default {
         hidden: true,
         params: script.inputs.map((x) => x.default),
         settings: () => open({ id: item.id }),
+        // The settings window of the indicator shows the inputs as fields, and "Code" opens the editor
+        settingsTitle: T('Code'),
+        fields: (cell, x, box) => {
+          const now = byId(item.id);
+          const script = now ? compileOf(now) : null;
+          if (!script?.ok || !script.inputs.length) return;
+          const values = paramsOf(script.inputs, x.p);
+          script.inputs.forEach((inp, k) =>
+            box.appendChild(
+              inputField(inp, values[k], (v) => {
+                values[k] = v;
+                apply(item.id, cell, values.slice());
+              })
+            )
+          );
+        },
         template: {
           shortName: title,
           series: overlay ? 'price' : 'normal',
@@ -1538,13 +1680,18 @@ export default {
     // ------------------------------------------------------------ a shared chart
     // The link carries the texts of the scripts that stand on the chart; one
     // that does not fit is left out together with its indicator, and the user is told
+    // A shared tab (payload.tab): the scripts of every chart of it, the active chart's first
+    const tabOf = (payload) => (Array.isArray(payload?.tab?.cells) ? payload.tab.cells : []);
+    const indsOf = (c) => (Array.isArray(c?.inds) ? c.inds : []);
     ctx.filter('share:payload', (payload) => {
-      const inds = Array.isArray(payload?.cell?.inds) ? payload.cell.inds : [];
-      const ids = inds.map((x) => scriptIdOf(x?.n)).filter(Boolean);
+      const inds = indsOf(payload?.cell);
+      const ids = [...inds, ...tabOf(payload).flatMap(indsOf)].map((x) => scriptIdOf(x?.n)).filter(Boolean);
       if (!ids.length) return undefined;
       const got = sharedScripts(list(), ids);
       const left = new Set(got.left);
-      const next = { ...payload, cell: { ...payload.cell, inds: inds.filter((x) => !left.has(scriptIdOf(x?.n))) } };
+      const keep = (c) => (c && typeof c === 'object' ? { ...c, inds: indsOf(c).filter((x) => !left.has(scriptIdOf(x?.n))) } : c);
+      const next = { ...payload, cell: keep(payload.cell) };
+      if (payload.tab && left.size) next.tab = { ...payload.tab, cells: tabOf(payload).map(keep) };
       if (got.list.length) next.x = { ...payload.x, [ctx.name]: { list: got.list } };
       if (got.left.some((id) => byId(id)?.src)) next.notes = [...(Array.isArray(payload.notes) ? payload.notes : []), T('An indicator of yours is too long for a link and was left out.')];
       return next;
@@ -1563,11 +1710,17 @@ export default {
         ctx.emit('scripts:change', list().map((x) => ({ ...x })));
         moveInline().catch(() => {});
       }
-      const inds = (Array.isArray(payload.cell?.inds) ? payload.cell.inds : []).map((x) => {
-        const id = scriptIdOf(x?.n);
-        return id && got.rename.has(id) && got.rename.get(id) !== id ? { ...x, n: indicatorName(got.rename.get(id)) } : x;
-      });
-      return { ...payload, cell: { ...payload.cell, inds } };
+      const renamed = (c) =>
+        c && typeof c === 'object'
+          ? {
+              ...c,
+              inds: indsOf(c).map((x) => {
+                const id = scriptIdOf(x?.n);
+                return id && got.rename.has(id) && got.rename.get(id) !== id ? { ...x, n: indicatorName(got.rename.get(id)) } : x;
+              }),
+            }
+          : c;
+      return { ...payload, cell: renamed(payload.cell), ...(payload.tab ? { tab: { ...payload.tab, cells: tabOf(payload).map(renamed) } } : {}) };
     });
 
     /** Saves a script (a new one without `id`) and redraws the charts that show it. */
@@ -1704,10 +1857,12 @@ export default {
     // A new script and a new strategy start with the parameter titled in the user's language
     const STARTER_SRC = starter(T);
     const STRATEGY_SRC = strategyStarter(T);
+    const COMPAT_SRC = compatStarter(T);
     const GROUP_TITLES = { average: T('Averages'), window: T('Windows and history'), indicator: T('Ready-made indicators'), logic: T('Conditions'), math: T('Math'), data: T('Other symbols and intervals'), setting: T('Settings'), output: T('Output'), strategy: T('Strategy') };
-    // The examples that compare with an index use the host's one (option `index`): the symbol is the datafeed's own
+    // The examples speak the user's language (titles, inputs, lines, alert texts — exampleSource);
+    // those that compare with an index use the host's one (option `index`): the symbol is the datafeed's own
     const exampleIndex = okSymbol(ctx.config.index) ? ctx.config.index : null;
-    const exampleOf = (key) => (exampleIndex ? EXAMPLES[key].replaceAll('"SPY"', `"${exampleIndex}"`) : EXAMPLES[key]);
+    const exampleOf = (key) => (exampleIndex ? exampleSource(key, T).replaceAll('"SPY"', `"${exampleIndex}"`) : exampleSource(key, T));
     // dirty — there is something to save; unsaved — the user typed something that would be lost
     const dirty = () => Boolean(draft) && (!draft.base || draft.base.src !== draft.src || draft.base.name !== draft.name);
     const unsaved = () => dirty() && Boolean(draft.touched) && Boolean(draft.src.trim());
@@ -1731,18 +1886,29 @@ export default {
     };
 
     function open({ id = null, example = '', fresh = false, strategy = false, compat = false } = {}) {
-      const want = id && byId(id) ? draftOf(byId(id)) : example && EXAMPLES[example] ? freshDraft(exampleOf(example), EXAMPLE_LIST.find((e) => e[0] === example)[1], example) : strategy ? freshDraft(STRATEGY_SRC) : compat && compatOn ? freshDraft(COMPAT_STARTER) : fresh || compat ? freshDraft() : null;
+      const want = id && byId(id) ? draftOf(byId(id)) : example && EXAMPLES[example] ? freshDraft(exampleOf(example), EXAMPLE_LIST.find((e) => e[0] === example)[1], example) : strategy ? freshDraft(STRATEGY_SRC) : compat && compatOn ? freshDraft(COMPAT_SRC) : fresh || compat ? freshDraft() : null;
       // The script of the draft was deleted meanwhile (another device): the text stays as a new one
       if (draft?.id && !byId(draft.id)) draft = { ...draft, id: null, base: null };
       // Unsaved typing is kept: for the same script silently, for another one — unless the user agrees to drop it
       const same = Boolean(want && draft && draft.id && draft.id === want.id);
-      if (want && (!draft || !unsaved() || (!same && confirm(T('Discard unsaved changes?'))))) draft = want;
+      if (want && (!draft || !unsaved() || (!same && ask(T('Discard unsaved changes?'))))) draft = want;
       const first = !draft;
       if (!draft) draft = list().length ? draftOf(list()[0]) : freshDraft();
       loadVals();
-      const pop = ui.openDialog('fc-scripts', (box) => build(box), () => {
-        view?.dispose();
-        view = null;
+      // A window, not a popup: it stays open while the chart is in use — "Apply to chart" and the
+      // chart are seen side by side; moved by its header, resized by its corner, the place is kept
+      // (ui.openWindow). On a phone — the whole screen, as before
+      // "Pin to the right" (`dock`): the editor becomes a column beside the charts, the charts narrow
+      const pop = ui.openWindow('scripts', 'fc-scripts', (box) => build(box), {
+        handle: '.fc-scripts-h',
+        dock: true,
+        // "Expand" — over the whole browser window; "Open in a separate window" — the code on a second monitor
+        expand: true,
+        popout: true,
+        onClose: () => {
+          view?.dispose();
+          view = null;
+        },
       });
       pop.setAttribute('role', 'dialog');
       pop.setAttribute('aria-label', T('My indicators'));
@@ -1847,7 +2013,7 @@ export default {
         if (compatOn) {
           const viaCompat = ui.btn('fc-ri fc-scripts-item fc-scripts-new', '');
           viaCompat.append(txt('b', '', T('New Pine Script indicator')));
-          viaCompat.addEventListener('click', () => pick(() => freshDraft(COMPAT_STARTER)));
+          viaCompat.addEventListener('click', () => pick(() => freshDraft(COMPAT_SRC)));
           side.appendChild(viaCompat);
         }
         const all = list();
@@ -1932,68 +2098,15 @@ export default {
         if (params.hidden) return;
         params.appendChild(txt('b', '', T('Parameters')));
         for (const inp of script.inputs) {
-          const label = ui.el('label', 'fc-scripts-param');
           const current = Object.hasOwn(draft.vals, inp.id) ? draft.vals[inp.id] : inp.default;
-          const commit = (v) => {
-            draft.vals[inp.id] = v;
-            // A saved script on the chart is recalculated at once; a draft — with the next "Apply"
-            if (onChart() && !dirty()) apply(draft.id, ctx.active(), valuesOf(script));
-            check();
-          };
-          // A Pine Script input with a list (a text with options, a source, a number of a list) — a select of the choices;
-          // a switch (input.bool, 0 or 1) — a box. The stored value is a number either way: an index or the number itself
-          // A color (input.color) — a color field; its transparency stays as in the script
-          if (inp.kind === 'color') {
-            const box = ui.el('input', 'fc-scripts-color');
-            box.type = 'color';
-            box.value = colorParamHex(current);
-            box.addEventListener('change', () => commit(colorParamOf(box.value, Object.hasOwn(draft.vals, inp.id) ? draft.vals[inp.id] : inp.default)));
-            label.append(txt('span', '', inp.title || inp.id), box);
-            params.appendChild(label);
-            continue;
-          }
-          const list = Array.isArray(inp.choices) ? inp.choices.map((t, i) => [i, t]) : Array.isArray(inp.options) && inp.options.length ? inp.options.map((v) => [v, String(v)]) : null;
-          if (list || inp.kind === 'bool') {
-            let box;
-            if (list) {
-              box = ui.el('select', 'fc-ip fc-scripts-pick');
-              for (const [v, t] of list) {
-                const o = ui.el('option');
-                o.value = String(v);
-                o.textContent = t;
-                box.appendChild(o);
-              }
-              box.value = String(current);
-              box.addEventListener('change', () => commit(Number(box.value)));
-            } else {
-              box = ui.el('input', 'fc-scripts-check');
-              box.type = 'checkbox';
-              box.checked = current !== 0;
-              box.addEventListener('change', () => commit(box.checked ? 1 : 0));
-            }
-            label.append(txt('span', '', inp.title || inp.id), box);
-            params.appendChild(label);
-            continue;
-          }
-          const field = ui.el('input', 'fc-ip');
-          field.type = 'number';
-          if (inp.min !== null && inp.min !== undefined) field.min = String(inp.min);
-          if (inp.max !== null && inp.max !== undefined) field.max = String(inp.max);
-          field.step = inp.integer ? '1' : String(inp.step || 'any');
-          field.value = String(Object.hasOwn(draft.vals, inp.id) ? draft.vals[inp.id] : inp.default);
-          field.addEventListener('change', () => {
-            let v = Number(field.value);
-            if (field.value === '' || !Number.isFinite(v)) v = inp.default;
-            if (inp.integer) v = Math.round(v);
-            v = Math.min(inp.max ?? Infinity, Math.max(inp.min ?? -Infinity, v));
-            field.value = String(v);
-            draft.vals[inp.id] = v;
-            // A saved script on the chart is recalculated at once; a draft — with the next "Apply"
-            if (onChart() && !dirty()) apply(draft.id, ctx.active(), valuesOf(script));
-            check();
-          });
-          label.append(txt('span', '', inp.title || inp.id), field);
-          params.appendChild(label);
+          params.appendChild(
+            inputField(inp, current, (v) => {
+              draft.vals[inp.id] = v;
+              // A saved script on the chart is recalculated at once; a draft — with the next "Apply"
+              if (onChart() && !dirty()) apply(draft.id, ctx.active(), valuesOf(script));
+              check();
+            })
+          );
         }
       };
       recheck = () => {
@@ -2056,7 +2169,7 @@ export default {
       };
       // Another script into the editor: unsaved changes are asked about first
       function pick(make) {
-        if (unsaved() && !confirm(T('Discard unsaved changes?'))) return;
+        if (unsaved() && !ask(T('Discard unsaved changes?'))) return;
         draft = make();
         loadVals();
         say('');
@@ -2150,7 +2263,7 @@ export default {
         }
       });
       delBtn.addEventListener('click', () => {
-        if (!draft.id || !confirm(T('Delete this indicator? It will be removed from all charts.'))) return;
+        if (!draft.id || !ask(T('Delete this indicator? It will be removed from all charts.'))) return;
         remove(draft.id);
         draft = list().length ? draftOf(list()[0]) : freshDraft();
         loadVals();
@@ -2158,7 +2271,7 @@ export default {
         setView('list');
       });
       backBtn.addEventListener('click', () => setView('list'));
-      closeBtn.addEventListener('click', () => ui.closePop());
+      closeBtn.addEventListener('click', () => ui.closeWindow('scripts'));
 
       // The cheat sheet takes the place of the list; a click on a name inserts it
       const chips = (names, text = (n) => n) => {
@@ -2256,11 +2369,15 @@ export default {
       // On a phone the window is the visible part of the screen: when the
       // on-screen keyboard opens it shrinks with it, and the buttons (placed
       // above the text there) stay in view
+      // On a wider screen the window keeps the place and the size the user gave it (ui.openWindow)
       const vv = globalThis.visualViewport;
+      let fitted = false;
       const fit = () => {
-        const phone = getComputedStyle(box).position === 'fixed';
-        box.style.height = phone && vv ? `${Math.round(vv.height)}px` : '';
-        box.style.top = phone && vv ? `${Math.round(vv.offsetTop)}px` : '';
+        const phone = getComputedStyle(box).position === 'fixed' && !box.classList.contains('fc-win-free');
+        if (!phone && !fitted) return;
+        fitted = phone && Boolean(vv);
+        box.style.height = fitted ? `${Math.round(vv.height)}px` : '';
+        box.style.top = fitted ? `${Math.round(vv.offsetTop)}px` : '';
       };
       vv?.addEventListener('resize', fit);
       vv?.addEventListener('scroll', fit);
@@ -2300,9 +2417,20 @@ export default {
       fill();
     }
 
-    ui.topButton({ icon: ICON.fx, title: T('My indicators'), priority: 45, onClick: () => (view ? ui.closePop() : open()) });
+    ui.topButton({ icon: ICON.fx, title: T('My indicators'), priority: 45, onClick: () => (view ? ui.closeWindow('scripts') : open()) });
     // Another module asks for the editor (the tester: "edit the strategy", "open an example")
     ctx.on('scripts:open', (target) => open(typeof target?.id === 'string' ? { id: target.id } : typeof target?.example === 'string' ? { example: target.example } : target?.strategy ? { strategy: true } : {}));
+    // Another module hands over a ready script (the signals of an indicator: "Check on history"): it is saved
+    // as the user's own — a script of the same name is updated instead of a second copy — and put on the chart;
+    // `done(result)` gets { id } or { why }
+    ctx.on('scripts:add', ({ name, source, cell, done } = {}) => {
+      if (typeof name !== 'string' || typeof source !== 'string' || !name || !source) return done?.({ why: 'empty' });
+      const same = list().find((x) => x.name === name);
+      const res = save({ id: same?.id || null, name, source });
+      if (!res?.id) return done?.({ why: res?.why || 'save' });
+      const put = apply(res.id, cell && ctx.cells().includes(cell) ? cell : ctx.active());
+      done?.(put?.ok ? { id: res.id } : { why: put?.why || 'apply' });
+    });
     // Charts that got their indicators before this module was there
     ctx.cells().forEach(announce);
     let destroyed = false;

@@ -10,6 +10,13 @@
 // with the chart like any other. A candle without volume has no bar; a symbol
 // without volume shows nothing at all.
 //
+// The built-in VOL draws moving averages of the volume over its columns; the
+// settings window of VOL (the gear of its legend) has a switch "Moving averages":
+// off, the item of cell.st.inds gets `s.ma: 0` and the engine gets no lengths
+// (C.engineParams) — the columns only. Its lengths `p` stay in the item, so the
+// averages come back as they were; an item without the field (every chart saved
+// before) is drawn with the averages, as always.
+//
 // Host options: createFireChart(el, { features: { volume: { height: 20 } } })
 // set the default height; `volume: false` switches the module off.
 import strings from './volume.i18n.js';
@@ -58,10 +65,21 @@ export function volumeText(v) {
   return String(n < 10 ? Math.round(n * 100) / 100 : n < 100 ? Math.round(n * 10) / 10 : Math.round(n));
 }
 
+/** The look of a VOL item with its moving averages on or off: `ma: 0` added or taken away, the rest kept. */
+export function withAverages(look, on) {
+  const s = { ...(look && typeof look === 'object' ? look : {}) };
+  if (on) delete s.ma;
+  else s.ma = 0;
+  return Object.keys(s).length ? s : undefined;
+}
+
+const CSS = '.fc-volume-ma { display: flex; align-items: center; gap: 8px; padding: 4px 2px; cursor: pointer; } .fc-volume-ma input { margin: 0; }';
+
 export default {
   name: 'volume',
   order: 205,
   strings,
+  css: CSS,
   setup(ctx) {
     const { T, theme } = ctx;
     const fallback = volumeHeight(ctx.config.height);
@@ -97,6 +115,27 @@ export default {
       const text = Number(bar?.volume) > 0 ? volumeText(bar.volume) : '—';
       return { name: T('Vol'), calcParamsText: '', legends: [{ title: '', value: text }] };
     }
+    // The settings window of the built-in VOL: its moving averages on or off
+    ctx.on('popup', (name, box, cell, entry) => {
+      if (name !== 'indicator' || !box || !cell || entry?.n !== 'VOL') return;
+      const row = ctx.ui.el('label', 'fc-volume-ma');
+      const c = ctx.ui.el('input');
+      c.type = 'checkbox';
+      c.checked = entry.s?.ma !== 0;
+      c.addEventListener('change', () => {
+        const s = withAverages(entry.s, c.checked);
+        if (s) entry.s = s;
+        else delete entry.s;
+        ctx.save();
+        ctx.applyIndicators(cell);
+        // the window is built again: its rows of lines follow the averages
+        if (cell.st.inds.includes(entry)) ctx.indicators.settings(cell, entry);
+      });
+      const t = ctx.ui.el('span');
+      t.textContent = T('Moving averages');
+      row.append(c, t);
+      box.appendChild(row);
+    });
     ctx.indicators.register({
       name: NAME,
       title: T('Volume on the price chart'),

@@ -28,6 +28,17 @@
 // `dayofweek`, `str.format_time(time)` and `time >= timestamp(2024, 1, 2)` give
 // what the language gives. The bars keep their stamps (rt.t): langTimes(rt)
 // gives both columns, barAtTime(rt, t) finds the bar of a time of the language.
+//
+// Holidays and short days are not in a session string. The host may give them
+// with the exchange's hours (`session.off` — dates the exchange does not trade,
+// `session.early` — date → the close of the regular session, "1300"), as a
+// datafeed gives the holidays and the corrections of a session: the exchange's
+// own sessions (regular, extended, the chart's) then know them — a weekly bar of
+// a week with a Friday holiday closes on Thursday, a daily bar of a short day
+// closes at 13:00 and so does the last bar of that day (session.islastbar), a
+// bar ahead (bars_back < 0) skips the holiday. A session string the script
+// writes itself does not know them, and a bar the datafeed has on a holiday
+// is still inside its session.
 import { def, defVar, defBar, defConst } from '../registry.js';
 import { fail } from '../errors.js';
 import { isNa, num, int, spend, textOf } from '../values.js';
@@ -219,22 +230,65 @@ export function parseSession(text) {
   return out;
 }
 const isDay = (r, d) => (r.days >> weekday(d)) & 1;
-// The range of a session the moment t falls in: { day (the trading day, days since 1970), start, end } or null
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const HHMM_RE = /^(\d{2})(\d{2})$/;
+const DAYS_MAX = 1000;
+/**
+ * The holidays and the short days of the run option `session` ({ off:
+ * ['2026-11-26', …], early: { '2026-11-27': '1300' } }) → { off: Set of days
+ * since 1970, early: Map day → minute of the close } or null; a bad entry is
+ * left out.
+ */
+export function sessionDays(ses) {
+  if (!ses || typeof ses !== 'object') return null;
+  const off = new Set();
+  const early = new Map();
+  if (Array.isArray(ses.off)) {
+    for (const d of ses.off.slice(0, DAYS_MAX)) {
+      const m = typeof d === 'string' ? DATE_RE.exec(d) : null;
+      if (m) off.add(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / DAY);
+    }
+  }
+  if (ses.early && typeof ses.early === 'object' && !Array.isArray(ses.early)) {
+    for (const [d, t] of Object.entries(ses.early).slice(0, DAYS_MAX)) {
+      const m = DATE_RE.exec(d);
+      const h = typeof t === 'string' ? HHMM_RE.exec(t) : null;
+      if (m && h && Number(h[1]) < 24 && Number(h[2]) < 60) early.set(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / DAY, Number(h[1]) * 60 + Number(h[2]));
+    }
+  }
+  return off.size || early.size ? { off, early } : null;
+}
+// A session of the exchange with its calendar: the holidays (off) and, for the regular hours, the short days (early)
+const withDays = (ses, days, regular) => (ses && days ? { ranges: ses.ranges, text: ses.text, off: days.off.size ? days.off : null, early: regular && days.early.size ? days.early : null } : ses);
+// The close of a short day T of a session (wall minutes), or -1
+const earlyOf = (ses, T) => (ses.early ? (ses.early.get(T) ?? -1) : -1);
+// The range of a session the moment t falls in: { day (the trading day, days since 1970), start, end } or null.
+// On a short day of the exchange the range ends at its early close
 function rangeAt(ses, z, t) {
   const w = wallOf(z, t);
   const D = Math.floor(w / DAY);
   const m = (w - D * DAY) / MIN;
-  for (const r of ses.ranges) {
-    if (!r.over) {
-      if (m >= r.a && m < r.b && isDay(r, D)) return { day: D, start: fromWall(z, D * DAY + r.a * MIN), end: fromWall(z, D * DAY + r.b * MIN) };
-    } else if (m >= r.a) {
-      if (isDay(r, D + 1)) return { day: D + 1, start: fromWall(z, D * DAY + r.a * MIN), end: fromWall(z, (D + 1) * DAY + r.b * MIN) };
-    } else if (m < r.b && isDay(r, D)) return { day: D, start: fromWall(z, (D - 1) * DAY + r.a * MIN), end: fromWall(z, D * DAY + r.b * MIN) };
+  let r = null;
+  for (const x of ses.ranges) {
+    if (!x.over) {
+      if (m >= x.a && m < x.b && isDay(x, D)) r = { day: D, start: fromWall(z, D * DAY + x.a * MIN), end: fromWall(z, D * DAY + x.b * MIN) };
+    } else if (m >= x.a) {
+      if (isDay(x, D + 1)) r = { day: D + 1, start: fromWall(z, D * DAY + x.a * MIN), end: fromWall(z, (D + 1) * DAY + x.b * MIN) };
+    } else if (m < x.b && isDay(x, D)) r = { day: D, start: fromWall(z, (D - 1) * DAY + x.a * MIN), end: fromWall(z, D * DAY + x.b * MIN) };
+    if (r) break;
   }
-  return null;
+  const e = r ? earlyOf(ses, r.day) : -1;
+  if (e >= 0) {
+    const cut = fromWall(z, r.day * DAY + e * MIN);
+    if (t >= cut) return null;
+    if (cut < r.end) r.end = cut;
+  }
+  return r;
 }
-// The trading day T of a session: from the open of its first range to the close of its last; null — no trading that day
+// The trading day T of a session: from the open of its first range to the close of its last; null — no
+// trading that day (a holiday of the exchange too); a short day closes early
 function dayBounds(ses, z, T) {
+  if (ses.off && ses.off.has(T)) return null;
   let s = Infinity;
   let e = -Infinity;
   for (const r of ses.ranges) {
@@ -244,7 +298,10 @@ function dayBounds(ses, z, T) {
     if (ws < s) s = ws;
     if (we > e) e = we;
   }
-  return s === Infinity ? null : { start: fromWall(z, s), end: fromWall(z, e) };
+  if (s === Infinity) return null;
+  const early = earlyOf(ses, T);
+  if (early >= 0 && T * DAY + early * MIN > s && T * DAY + early * MIN < e) e = T * DAY + early * MIN;
+  return { start: fromWall(z, s), end: fromWall(z, e) };
 }
 // A calendar day of the zone, when no session is known
 const calBounds = (z, T) => ({ start: fromWall(z, T * DAY), end: fromWall(z, (T + 1) * DAY) });
@@ -321,6 +378,7 @@ function nextBucket(b, t, tf, ses, z) {
     // The next range that opens: later the same trading day (after a lunch break) or on the next day that trades
     const T = tradingDay(ses, z, t);
     for (let d = T; d <= T + 14; d++) {
+      if (ses.off && ses.off.has(d)) continue;
       let best = Infinity;
       for (const r of ses.ranges) {
         if (!isDay(r, d)) continue;
@@ -344,8 +402,9 @@ export function ctxOf(rt) {
   let x = rt.cache.get('time:ctx');
   if (!x) {
     const h = rt.sym.hours || {};
-    const regular = parseSession(h.regular) || null;
-    const extended = parseSession(h.extended) || null;
+    const days = rt.sym.days || null;
+    const regular = withDays(parseSession(h.regular) || null, days, true);
+    const extended = withDays(parseSession(h.extended) || null, days, false);
     x = { z: zoneRec(rt.tz) || UTC, regular, extended, chart: rt.sym.session === 'extended' && extended ? extended : regular };
     rt.cache.set('time:ctx', x);
   }
@@ -436,9 +495,9 @@ const barClose = (rt, j) => (j >= 0 && j < rt.n ? langTimes(rt).c[j] : NaN);
 function sessionArg(rt, s, node) {
   if (s === undefined || isNa(s) || s === '') return null;
   if (typeof s !== 'string') throw fail('E_ARG_TYPE', node, { name: node.callee ? calleeName(node) : 'time', arg: 'session' });
-  const h = rt.sym.hours || {};
-  if (s === 'regular') return parseSession(h.regular) || null;
-  if (s === 'extended') return parseSession(h.extended || h.regular) || null;
+  // session.regular / session.extended — the exchange's own, with its holidays and short days
+  if (s === 'regular') return ctxOf(rt).regular;
+  if (s === 'extended') return ctxOf(rt).extended || ctxOf(rt).regular;
   const p = parseSession(s);
   if (p === false) throw fail('E_SESSION', node, { text: s.slice(0, 60) });
   return p;

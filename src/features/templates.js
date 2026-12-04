@@ -21,6 +21,7 @@
 // Control object: chart.templates.list() / apply(id, { all }) / save(name) /
 // rename(id, name) / remove(id) / setDefault(id | null) / getDefault().
 import strings from './templates.i18n.js';
+import { normIndLook, IND_LOOK } from '../calc.js';
 
 /**
  * Caps of the saved slice: templates, name length, indicators per template,
@@ -45,8 +46,10 @@ const cleanText = (v, max) => (typeof v === 'string' ? v.replace(/[\s\u0000-\u00
 
 /**
  * Indicators of a template: { n, p, main } with a well-formed name and finite
- * numbers as settings. A second indicator with the same name in the same
- * place is dropped — a chart cannot hold two.
+ * numbers as settings, and the look of its lines (`s`, as on a chart) when the
+ * user changed it. Whether it was hidden is not kept: a template puts its
+ * indicators on a chart to be seen. A second indicator with the same name in
+ * the same place is dropped — a chart cannot hold two.
  */
 export function normInds(raw, max = TEMPLATE_LIMITS.inds) {
   const out = [];
@@ -58,7 +61,10 @@ export function normInds(raw, max = TEMPLATE_LIMITS.inds) {
     const key = `${x.n}|${main}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ n: x.n, p: (Array.isArray(x.p) ? x.p : []).filter((v) => typeof v === 'number' && Number.isFinite(v)).slice(0, TEMPLATE_LIMITS.params), main });
+    const item = { n: x.n, p: (Array.isArray(x.p) ? x.p : []).filter((v) => typeof v === 'number' && Number.isFinite(v)).slice(0, TEMPLATE_LIMITS.params), main };
+    const look = normIndLook(x.s);
+    if (look && JSON.stringify(look).length <= IND_LOOK.chars) item.s = look;
+    out.push(item);
   }
   return out;
 }
@@ -276,8 +282,8 @@ export default {
     };
     let button = null;
     function open(anchor = button) {
-      const pop = ui.openPop(anchor, 'fc-templates', () => {});
-      if (!pop) return;
+      // The list is built inside the fill: the core measures the popup after it, to place it and cap its height
+      let pop = null;
       const render = () => {
         pop.textContent = '';
         const cell = ctx.active();
@@ -362,7 +368,10 @@ export default {
           for (const t of ready) box.appendChild(rowOf(t));
         }
       };
-      render();
+      ui.openPop(anchor, 'fc-templates', (box) => {
+        pop = box;
+        render();
+      });
     }
     button = ui.topButton({ icon: ICON.main, label: T('Templates'), title: T('Indicator templates'), priority: 50, onClick: (b) => open(b) });
     // The same window from the Indicators dialog: an entry right under its search field

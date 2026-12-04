@@ -4,7 +4,7 @@
 // Node tests.
 //
 // A feature is a plain object, the default export of features/<name>.js:
-//   { name, order?, strings?, css?, state?: { norm?, cell?, max? }, layouts?, tools?, setup(ctx) }
+//   { name, order?, strings?, css?, state?: { norm?, cell?, max? }, layouts?, tools?, datafeed?, setup(ctx) }
 // Built-in ones are listed in features/index.js; a host page passes its own
 // through options.plugins and switches built-in ones off with
 // options.features = { <name>: false }.
@@ -25,6 +25,7 @@ export function checkFeature(f) {
   if (f.setup !== undefined && typeof f.setup !== 'function') return 'setup must be a function';
   if (f.order !== undefined && !Number.isFinite(f.order)) return 'order must be a number';
   if (f.css !== undefined && typeof f.css !== 'string') return 'css must be a string';
+  if (f.datafeed !== undefined && typeof f.datafeed !== 'function') return 'datafeed must be a function (datafeed, env) → datafeed';
   if (f.strings !== undefined && (!f.strings || typeof f.strings !== 'object')) return 'strings must be { <language>: { <English phrase>: <translation> } }';
   if (f.state !== undefined) {
     if (!f.state || typeof f.state !== 'object') return 'state must be { norm?, cell?, max? }';
@@ -372,10 +373,12 @@ export function selectionBarPlace(ys, height, { bar = 40, pad = 6, foot = 30, ne
  * — the button, the state slice, the public methods — and the module itself
  * arrives by import() when the user asks for it or when the state already has
  * its data.
- *   def: { name, order, strings, load, max?, keep?, eager?, accept?, button?, wake?, methods? }
+ *   def: { name, order, strings, load, max?, keep?, cell?, eager?, accept?, button?, wake?, methods?, needs? }
  *     load()       — () => import('./features/<name>.js'): the real feature is its default export;
  *     keep(raw)    — what stays of the stored slice until the real normalizer is there (a bounded shape
  *                    check: the core still caps its size); max — the bigger size cap of the slice;
+ *     cell(raw)    — the normalizer of the module's slice of a chart (cell.x[name]) while the module is
+ *                    not loaded (a small pure function from a light file); the real one takes over after;
  *     eager(slice) — true when the stored slice means the module is needed at once;
  *     accept(slice, extra) — a shared chart is being added to the user's layout and brings this module's
  *                    extras (payload.x[name]) while the module is not set up: the new slice with them taken
@@ -385,7 +388,9 @@ export function selectionBarPlace(ys, height, { bar = 40, pad = 6, foot = 30, ne
  *                    first ui.topButton() call gets this button instead of a new one;
  *     wake         — events that load the module: { '<event>': (args) => what to do once it is loaded };
  *     methods      — names of the public methods (chart.<name>.<method>): until the module is loaded
- *                    each of them loads it and returns a promise of the real result.
+ *                    each of them loads it and returns a promise of the real result;
+ *     needs        — the name of a provider (ctx.provider) the module cannot work without: when the host
+ *                    gives none, the stand-in sets up nothing — no button, no methods, no loading.
  * The result is an ordinary feature object with `lazy: true`; `feature.loaded()` tells whether the
  * real module is in memory.
  */
@@ -401,8 +406,13 @@ export function lazyFeature(def) {
     loaded: () => Boolean(real),
     strings: def.strings || {},
     // The real normalizer as soon as it is in memory; the shape check until then
-    state: { norm: (raw, h) => (real?.state?.norm ? real.state.norm(raw, h) : real ? undefined : keep(raw)), ...(def.max ? { max: def.max } : {}) },
+    state: {
+      norm: (raw, h) => (real?.state?.norm ? real.state.norm(raw, h) : real ? undefined : keep(raw)),
+      ...(def.max ? { max: def.max } : {}),
+      ...(typeof def.cell === 'function' ? { cell: (raw, h) => (real?.state?.cell ? real.state.cell(raw, h) : def.cell(raw, h)) } : {}),
+    },
     setup(ctx) {
+      if (def.needs && !ctx.provider(def.needs)) return;
       const { ui } = ctx;
       let started = null;
       let gone = false;
@@ -450,6 +460,7 @@ export function lazyFeature(def) {
       const button = def.button
         ? ui.topButton({ icon: ui.icon(def.button.icon || ''), title: ctx.T(def.button.title), priority: def.button.priority, side: def.button.side, onClick: (b, cell) => start().then(() => clicks.forEach((fn) => fn(b, cell)), () => (started = loading = null)) })
         : null;
+
       for (const name of def.methods || []) face[name] = (...args) => start().then(() => face[name](...args));
       face.load = () => start();
       ctx.expose({ [def.name]: face });
@@ -475,7 +486,53 @@ export function lazyFeature(def) {
       ctx.filter('share:wait', (list) => (started && !ready ? [...(Array.isArray(list) ? list : []), started.then(() => {}, () => {})] : undefined));
       ctx.on('state:load', check);
       check();
+      // Drawing tools of a pack (`tools`, drawPack below): on the left toolbar from the start; the
+      // module comes when one is picked, when its group is opened or when a chart has such a drawing
+      const fetchPack = () =>
+        start().catch((e) => {
+          started = loading = null;
+          throw e;
+        });
+      for (const t of Array.isArray(def.tools) ? def.tools : []) ctx.tools.declare?.(t.group, { ...t, title: ctx.T(t.title), ...(t.sub ? { sub: ctx.T(t.sub) } : {}) }, fetchPack);
+      // Tools that exist already whose template the module draws (`takes`, drawPack): they wait for it too
+      for (const name of Array.isArray(def.takes) ? def.takes : []) ctx.tools.take?.(name, fetchPack);
+      // Indicators the module registers (`indicators`): a chart that already has one of them — a saved
+      // layout, a shared chart, a template — wakes the module, and the chart gets it as soon as it is set up
+      const names = Array.isArray(def.indicators) ? def.indicators : [];
+      if (names.length) {
+        const want = (cell) => {
+          if (!started && cell?.st?.inds?.some((x) => names.includes(x.n))) start().catch(() => (started = loading = null));
+        };
+        for (const event of ['cell:create', 'cell:indicators']) ctx.on(event, want);
+        ctx.on('tab:change', () => ctx.cells().forEach(want));
+      }
     },
   };
+  if (Array.isArray(def.tools)) feature.tools = def.tools.map((t) => t.name);
+  return feature;
+}
+
+/**
+ * A pack of drawing tools loaded on demand (draw-packs.js; docs/FEATURES.md,
+ * "A pack of drawing tools"). `def` is the pack's declaration — `name`,
+ * `order`, `tools` ([{ group, sub?, name, title, icon, settings?, levels?,
+ * anchor? }], `icon` — the inner markup of a 20×20 stroke icon, `title` — the
+ * English phrase), `takes` (names of tools the terminal has already whose
+ * template the module replaces), `strings` (translations of the titles and sections) — and
+ * `load`, the import() of the module that registers the overlays and calls
+ * ctx.tools.add for the same names. Returns a feature for the terminal's list.
+ */
+export function drawPack(def) {
+  const tools = (Array.isArray(def?.tools) ? def.tools : []).filter((t) => t && typeof t.name === 'string' && typeof t.group === 'string');
+  const icon = (inner) => `<svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${inner || ''}</svg>`;
+  const feature = lazyFeature({
+    name: def.name,
+    order: def.order ?? 600,
+    strings: { ru: {}, es: {}, fr: {}, ...(def.strings || {}) },
+    load: def.load,
+    tools: tools.map((t) => ({ ...t, icon: String(t.icon || '').startsWith('<svg') ? t.icon : icon(t.icon) })),
+    takes: (Array.isArray(def?.takes) ? def.takes : []).filter((n) => typeof n === 'string'),
+  });
+  feature.pack = true;
   return feature;
 }

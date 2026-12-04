@@ -302,7 +302,7 @@ export function placePlate(ax, ay, w, h, position, shape, bounding, tail = 5) {
   y0 = Math.max(2, Math.min(bounding.height - h - 2, y0));
   return { x0, y0, x1: x0 + w, y1: y0 + h };
 }
-function paintPlate(g, rect, { ax, ay, position, shape, color, ink, text, font, px, align = 'center' }) {
+function paintPlate(g, rect, { ax, ay, position, shape, color, ink, text, font, px, align = 'center', outline = null }) {
   const lines = text.split('\n');
   if (shape === 'callout' || shape === 'box') {
     g.beginPath();
@@ -351,6 +351,14 @@ function paintPlate(g, rect, { ax, ay, position, shape, color, ink, text, font, 
   const tx = align === 'left' ? rect.x0 + 4 : align === 'right' ? rect.x1 - 4 : (rect.x0 + rect.x1) / 2;
   const lh = px + 2;
   const top = (rect.y0 + rect.y1) / 2 - ((lines.length - 1) * lh) / 2;
+  // An outlined text: the outline under the letters, in the color of the label
+  if (outline) {
+    g.strokeStyle = outline;
+    g.lineWidth = 3;
+    g.lineJoin = 'round';
+    lines.forEach((line, k) => g.strokeText(line, tx, top + k * lh));
+    g.lineWidth = 1;
+  }
   lines.forEach((line, k) => g.fillText(line, tx, top + k * lh));
 }
 function textBox(g, text, font, px, shape) {
@@ -480,7 +488,7 @@ export function drawOutput(g, env) {
   }
   if (out.labels?.length) paintLabelSets(g, out.labels, { X, Y, bars, range, bounding, palette, font, mode, lang, overlay, taken });
   // Tables last, over everything: a small chart has no room for them
-  if (mode !== 'dots') for (const t of objects.tables || []) paintTable(g, t, { bounding, palette, font, mode, lang, stack: env.stack, overlay });
+  if (mode !== 'dots') for (const t of objects.tables || []) paintTable(g, t, { bounding, palette, font, mode, lang, stack: env.stack, overlay, tips: Array.isArray(env.tips) ? env.tips : null });
 }
 
 // ---------------------------------------------------------------- areas
@@ -1010,8 +1018,9 @@ function paintObjects(g, objects, { X, Y, bars, bounding, palette, font, mode, f
     const rect = placePlate(ax, ay, Math.max(size.w, o.shape === 'text' ? 0 : 12), size.h, position, o.shape, bounding);
     placed.push(rect);
     tip(rect.x0, rect.y0, rect.x1, rect.y1);
-    const ink = o.textColor || (o.shape === 'text' ? o.color || palette.text : inkOn(color, palette.text));
-    paintPlate(g, rect, { ax, ay, position, shape: o.shape, color, ink, text: o.text, font: f, px, align: o.align });
+    const outline = o.outline && o.shape === 'text' ? color : null;
+    const ink = o.textColor || (outline ? inkOn(color, palette.text) : o.shape === 'text' ? o.color || palette.text : inkOn(color, palette.text));
+    paintPlate(g, rect, { ax, ay, position, shape: o.shape, color, ink, text: o.text, font: f, px, align: o.align, outline });
   }
 }
 
@@ -1056,7 +1065,7 @@ export function tableLayout(g, t, { font, mode, lang, bounding }) {
   }
   return { cells, cols, rows, width: cols.reduce((a, b) => a + b, 0), height: rows.reduce((a, b) => a + b, 0) };
 }
-function paintTable(g, t, { bounding, palette, font, mode, lang, stack, overlay }) {
+function paintTable(g, t, { bounding, palette, font, mode, lang, stack, overlay, tips = null }) {
   const lay = tableLayout(g, t, { font, mode, lang, bounding });
   if (!lay.width || !lay.height) return;
   let [v, h] = t.position.split('-');
@@ -1089,6 +1098,8 @@ function paintTable(g, t, { bounding, palette, font, mode, lang, stack, overlay 
       g.fillStyle = c.bg;
       g.fillRect(cx0, cy0, w, hh);
     }
+    // A cell with a tooltip: where it is, for the hint under the pointer (the caller shows it, as for labels)
+    if (c.tooltip && tips && tips.length < DRAW_LIMITS.tips) tips.push({ x0: cx0, y0: cy0, x1: cx0 + w, y1: cy0 + hh, text: c.tooltip });
     if (!c.text) continue;
     // A cell of a size of its own cuts off what does not fit
     const clip = Boolean(c.w || c.h);

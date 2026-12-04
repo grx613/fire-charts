@@ -1,4 +1,4 @@
-# Fire Charts: writing a feature module
+# FiRe Charts: writing a feature module
 
 Everything beyond the core shell — a new button, a panel, a drawing tool, an
 indicator, a data overlay — is a **feature module**: one file in `src/features/`
@@ -86,12 +86,13 @@ That is the whole hookup. Rules that keep modules independent:
 |---|---|---|
 | `name` | string, required | Unique id, `[a-z][a-z0-9-]{1,23}` |
 | `setup(ctx)` | function | Called once per terminal, after the shell is built and before the first chart. May be `async`; an error is reported and the terminal goes on without the module |
-| `order` | number, default `500` | Modules are set up in this order (then by name); it is also the order of their buttons in a slot. Built-in: `ranges` 100, `layouts` 300, `replay` 300, `scripts` 310, `templates` 320, `tester` 330, `share` 780, `watchlist` 790, `snapshot` 800, `csv` 810 |
+| `order` | number, default `500` | Modules are set up in this order (then by name); it is also the order of their buttons in a slot. Built-in: `ranges` 100, `layouts` 300, `replay` 300, `scripts` 310, `templates` 320, `tester` 330, `paper` 340, `values` 520, `maximize` 530, `pick` 535, `share` 780, `watchlist` 790, `snapshot` 800, `csv` 810 |
 | `strings` | `{ ru: {…}, es: {…}, fr: {…} }` | Translations, English phrase → text |
 | `css` | string | Injected once per page as `<style id="fc-css-<name>">` |
 | `state` | `{ norm?, cell?, max? }` | Normalizers of the module's persistent data and, for a module that stores texts, a bigger size cap, see [State](#state) |
 | `layouts` | `{ key: charts }` | Extra chart layouts (up to 16 charts), see [Layouts](#layouts) |
 | `tools` | `string[]` | Names of the drawing tools the module adds with `ctx.tools.add`, see [Drawing tools](#drawing-tools). A host counts the tools of a build from this list without starting a browser |
+| `datafeed` | `(datafeed, { C, T }) → datafeed` | A wrapper of the host's datafeed, called once before anything is loaded, see [Wrapping the datafeed](#wrapping-the-datafeed) |
 
 ## What is on `ctx`
 
@@ -129,13 +130,16 @@ State and charts
 | `ctx.setType(cell, type)` | Switch the chart kind — one of `ctx.C.CHART_TYPES`. The code of the kinds the engine does not draw is loaded first, so the call is asynchronous |
 | `ctx.intervals` | `intervals.js` and the names of the intervals: `.parseTf(id)`, `.okTf(id)`, `.tfMs(id)`, `.tfDaily(id)`, `.planOf(id, symbol.tfs)` (how the interval is got: asked as is, merged from a base interval, or `null`), `.tfBarEnd(timestamp, id)`, `.short(id)` and `.title(id)` — the texts of its button and of its menu entry |
 | `ctx.openSymbol(ref)` | Open a symbol in its own tab, or focus the tab that has it |
-| `ctx.reload(cell)` | Load the chart again — the way to apply a changed filter |
+| `ctx.reload(cell, { keepScale })` | Load the chart again — the way to apply a changed filter. `keepScale: true` — the same symbol and interval loaded anew (a hole in the bars): a price range the user set by hand comes back once the bars are in |
 | `ctx.rebuild()` | Redraw the tab strip and rebuild the charts after you changed tabs or cells in the state |
 | `ctx.setLayout(key)` | Switch the current tab to a layout |
 | `ctx.setTool(name \| null)` | Start a drawing tool on the active chart, or drop the current one |
-| `ctx.applyLook(cell)` | Re-apply chart type, scale and theme |
+| `ctx.applyLook(cell)` | Re-apply chart type, scale and theme. A price range the user set by hand (dragging or wheeling the price axis) is kept |
+| `ctx.keepScale(cell, fn)` | Run `fn` — your own `chart.overrideYAxis` on the price pane (gaps, an inverted axis) — keeping a price range the user set by hand: the engine fits the axis to the candles again on every override. Only the user resets it: a double click on the axis or a scale button (`price-scale.js`) |
 | `ctx.applyIndicators(cell)` | Re-create the indicators of `cell.st.inds` (after you changed that list) |
 | `ctx.refreshDrawings(cell?)` | Ask the `drawing:show` filter again for every drawing of the chart (of all charts without an argument) — call it when your answer changes |
+| `ctx.addDrawings(ref, list)` | Add drawings to a symbol for the user — what the user would get by drawing them by hand: `list` is in the saved form (`{ n, p: [[timestamp, price]], t?, c? }`, `n` — a tool name), every item goes through the same cleaning as a stored drawing, the list of the symbol stays within `LIMITS.drawPer`, the charts of the symbol redraw, the `drawings` event fires and one undo removes them all. Returns how many were added |
+| `ctx.setDrawings(ref, list)` | Replace the drawings of a symbol with `list` (the saved form, cleaned and capped as in `addDrawings`): the charts of the symbol redraw, the `drawings` event fires, one undo brings the old list back. Returns `true` when something changed. For a module that keeps the drawings of several windows of one user in step (`features/windows.js`) — not for adding a drawing |
 
 Data
 
@@ -155,9 +159,9 @@ Hooks and registries
 | `ctx.filter(name, fn)` | Take part in data loading. [Filters](#filters-changing-what-a-chart-loads) |
 | `ctx.pipe(name, value, …args)` | Run a filter chain of your own (`<name>:<what>`) so that other modules can adjust your result |
 | `ctx.expose(methods)` | Add methods to the control object the host gets. [Public API](#public-api) |
-| `ctx.indicators` | `.register(def)`, `.title(name)`, `.defaults(name)`, `.has(name)` — whether the terminal knows an indicator with this name (a built-in one counts even while its pack is still on the way), `.ready()` — a promise of the moment all built-in indicators are registered with the engine, `.legendButton({ id, path, onClick })` — an icon in the legend of every indicator. [Indicators](#indicators) |
-| `ctx.tools` | `.add(group, { name, title, icon, text, actions })`, `.action(names, { title, icon, on, onClick })` — a button on the bar of a selected drawing of tools that exist already, `.list()` → `[{ group, name, title }]` of every tool on the toolbar. [Drawing tools](#drawing-tools) |
-| `ctx.layouts` | `.add(key, { title, icon })`. [Layouts](#layouts) |
+| `ctx.indicators` | `.register(def)`, `.title(name)`, `.defaults(name)`, `.has(name)` — whether the terminal knows an indicator with this name (a built-in one counts even while its pack is still on the way), `.label(name)` — its short name (RSI; the title of a script), `.ready()` — a promise of the moment all built-in indicators are registered with the engine, `.legendButton({ id, path, onClick, when })` — an icon in the legend of every indicator (`when(cell, entry)` — leave it out or swap its path); for an item of `cell.st.inds` — `.settings(cell, entry)` (its settings window, as the gear of its legend), `.hide(cell, entry, yes)`, `.remove(cell, entry)` (as the cross of its legend). [Indicators](#indicators) |
+| `ctx.tools` | `.add(group, { name, title, icon, text, actions, sub, settings, levels, ends, anchor })`, `.action(names, { title, icon, on, onClick })` — a button on the bar of a selected drawing of tools that exist already, `.look(chart, overlay)` — the settings of a drawing for your template, `.group(key, { title })`, `.declare(group, tool, load)` — a tool whose code comes later (packs do it for you), `.list()` → `[{ group, name, title, sub?, loaded }]` of every tool on the toolbar. [Drawing tools](#drawing-tools), [Settings of a drawing](#settings-of-a-drawing), [A pack of drawing tools](#a-pack-of-drawing-tools) |
+| `ctx.layouts` | `.add(key, { title, icon })`; `.size(key)` — how many charts a layout has, 0 for one nobody declared. [Layouts](#layouts) |
 | `ctx.ui` | Elements, buttons, popups, slots, the side panel. [Interface](#interface) |
 | `ctx.labels` | `.place(cell, items, options)`, `.clear(cell)` — a board shared by all modules for the labels they pin to the price axis. [Labels at the price axis](#labels-at-the-price-axis) |
 | `ctx.theme` | `.color(cssVar, fallback)` → computed color, `.alpha(color, a)`, `.rgba(hex, a)`, `.bg()` (chart background), `.styles(type, multi)` (engine styles of the theme), `.font`, `.lineColors` |
@@ -169,10 +173,11 @@ Hooks and registries
 | | |
 |---|---|
 | `cell.i` | Its place in the tab |
-| `cell.st` | Its state: `{ ref, tf, type, scale, inds: [{ n, p, main }], x? }` |
+| `cell.st` | Its state: `{ ref, tf, type, scale, inds: [{ n, p, main, h?, s? }], fold?, x? }` — `h`, `s` and `fold`: a hidden indicator, the look of its lines, the folded legends ([API.md](API.md#indicators-on-a-chart)) |
 | `cell.chart` | The KLineChart instance — the whole engine API |
 | `cell.info` | `SymbolInfo` of the symbol (after `cell:load` resolved it), or `null` |
 | `cell.raw` | Loaded bars, oldest first: `{ timestamp, open, high, low, close, volume? }`. With Heikin Ashi the chart shows converted bars, `raw` stays as loaded |
+| `cell.viewPut` | `true` on `cell:ready` when the view the user had (candle width, place in the history, a price range set by hand) was put back on these bars — after another tab and back or a reload (`chart-view.js`). Leave the candle width alone then |
 | `cell.box`, `cell.holder`, `cell.head`, `cell.msg` | Elements: the cell (it is `position: relative` — put your own absolutely positioned layer here), the chart holder, the header, the message |
 
 Do not call `cell.chart.setSymbol()`, `setPeriod()` or `setDataLoader()`: in the engine
@@ -191,17 +196,19 @@ not reload forever. Use `ctx.setSymbol`, `ctx.setInterval`, `ctx.reload` and the
 | `cell:ready` | `cell` | The first chunk is on the chart and the drawings are restored |
 | `cell:indicators` | `cell` | The indicators were re-created. The engine removes **all** indicators before that — re-create the ones your module added by itself |
 | `indicators:list` | `box, { cell, query, refresh, view }` | The Indicators dialog (re)built its list of indicators to add: on opening, on every keystroke in its search field and on a change of section. Add a group of your own to `box` (a `fc-hint` title and `fc-ri` buttons); `query` is the lower-case search text, `refresh()` redraws the dialog after you changed `cell.st.inds`, `view` is the section on screen — `'all'` or `'mine'` (the event is not sent for the sections of built-in indicators). A module that adds a group makes the “Mine” section appear |
+| `indicators:on` | `box, cell` | The Indicators dialog drew the heading of its section “On this chart” (on opening and after every change in that section). `box` is the heading row (`fc-ion-h`): after the title the core puts “Hide all” / “Show all” there (two indicators or more), and a module may add a small switch for the whole chart or terminal of its own — the module of values on the price scale adds “Values on the price scale” |
 | `indicators:ready` | — | The indicator pack is loaded: every built-in indicator is registered with the engine and the charts that waited for one of them were redrawn |
 | `cell:look` | `cell` | Chart type, scale or theme styles were applied |
 | `cell:active` | `cell` | Another chart of the tab became active |
 | `cell:dispose` | `cell` | The chart is about to be destroyed |
 | `sync` | `cell` | The toolbar was refreshed for the active chart — update the state of your buttons |
-| `popup` | `name, box, cell` | A built-in menu or dialog was built (and built again after every change inside it): `name` is `'layout'`, `'type'` or `'indicators'`, `box` — its element. Add your own entries to `box` (`features/templates.js` puts a row into the Indicators dialog, `features/layouts.js` adds the link switches to the layout menu) |
+| `popup` | `name, box, cell, entry?` | A built-in menu or dialog was built (and built again after every change inside it): `name` is `'layout'`, `'type'`, `'indicators'` or `'indicator'` (the settings window of one indicator; `entry` — its item in `cell.st.inds`), `box` — its element. Add your own entries to `box` (`features/templates.js` puts a row into the Indicators dialog, `features/layouts.js` adds the link switches to the layout menu, `features/values.js` — the switches of the labels on the price scale to the settings window of an indicator, `features/volume.js` — “Moving averages” to the window of `VOL`, `features/price-line.js` — the price line switch to the chart type menu) |
 | `drawings` | `ref, { prev, next }` | The drawings of a symbol changed (drawn, moved, removed, undo/redo). `prev` and `next` are the saved lists before and after — a module that keeps something with a drawing (an alert on a trend line) sees which one moved and which one is gone |
 | `state:save` | `state` | The state is about to be stored |
 | `state:load` | `state` | The state object was replaced by the remote copy — re-read your slice |
 | `key` | `event, cell` | A key was pressed outside input fields, before the built-in shortcuts (Esc, Delete, Ctrl+Z/Y). `event.preventDefault()` takes the key |
 | `theme` | — | The page theme changed (after every chart got `cell:look`) |
+| `winfull` | `on` | The terminal went over the whole browser window (“Fill the browser window”, or a window expanded with `expand`) or came back. The charts get `resize` as well |
 | `resize` | — | The chart area changed its size |
 | `destroy` | — | The terminal is being removed: clear your timers and `document` listeners |
 
@@ -221,6 +228,7 @@ run in module order.
 | `tick` | `bar`, `cell` | Change a refreshed bar, or return `null` to drop it |
 | `scale` | `'normal'` \| `'log'` \| `'percent'`, `cell` | Force another price scale while your module needs it; the saved one (`cell.st.scale`) is untouched and comes back when the filter stops answering. Call `ctx.applyLook(cell)` when your answer changes |
 | `menu` | `items`, `cell`, `point` | Add entries to the menu of a chart — a right click or a long press. See [The chart menu](#the-chart-menu) |
+| `drawing:add` | `list`, `ref` | Drawings about to be added in one go — a paste (Ctrl+V), a duplicate, `ctx.addDrawings` — in the saved form. Return a shorter list to keep some of them out (an empty one adds nothing): `features/draw-shapes.js` keeps the freehand strokes within its budget of points this way. What the user draws by hand does not pass here |
 | `drawing:show` | `true`, `cell`, `drawing` | Return `false` to keep one of the user's drawings out of sight for now. `drawing` is the saved form: `{ n, p: [[timestamp, price]], t?, c? }`. The drawing stays in the state and comes back when the filter stops answering; call `ctx.refreshDrawings(cell)` when your answer changes. The replay module hides what was drawn on later candles this way |
 
 Bar replay (`features/replay.js`) is built on exactly these: it remembers the replay
@@ -248,7 +256,7 @@ values) — sets parameters with `ctx.pipe('scripts:params', null, { id, cell, v
 and opens the editor with `ctx.emit('scripts:open', { id })`. A strategy that reads other
 symbols comes with `options(bars)` — the third argument of `backtest()` with their bars
 for those candles — and `scripts:data` (`{ cell }`) says that such bars came or changed.
-The alerts on scripts (`alert-rules-ui.js`) ask `ctx.pipe('scripts:alertable', [], cell)`
+Other filters and events of this kind: `pick:actions` (value `[]`, the chart and the item of `cell.st.inds` — actions next to “Settings · Hide · Remove” of a picked indicator line: `{ icon, title, on?, onClick(cell, item) }`), `alerts:ruleable` (true when the alerts module can open the form of an alert on an indicator) with the event `alerts:rule` (`{ cell, name, params, rule }` — the form filled with the rule), `scripts:add` (`{ name, source, cell, done }` — a script saved as the user's own and put on the chart) and `tester:show` (open the report of the strategy tester), `keys:list` (rows of the cheat sheet of keyboard shortcuts). The alerts on scripts (`alert-rules-ui.js`) ask `ctx.pipe('scripts:alertable', [], cell)`
 — the scripts on the chart: `{ id, name, lang, title, src, script, values, explain }` —
 and `ctx.pipe('scripts:item', null, id)` — a saved script by id, to tell whether it was
 edited after an alert was set on it. A module that is not
@@ -348,11 +356,39 @@ ctx.filter('menu', (items, cell, point) => {
 
 `point` is `{ x, y, price, timestamp }`: the place inside the chart holder in pixels
 and, over the price pane, the price and the time under it (`null` elsewhere). An
-entry is `{ title, icon?, onClick(cell, point) }`. A right click on a drawing still
-removes it, as before, and opens no menu. An overlay of your own must take the right
+entry is `{ title, icon?, onClick(cell, point) }`. A right click on one of the user's
+drawings opens the menu of that drawing instead (copy, lock, settings… — [Drawing
+tools](#drawing-tools)); the filter is not asked then. An overlay of your own must take the right
 click itself, or the engine removes it: `onRightClick: (e) => e.preventDefault()` —
 the menu then opens as usual, and your filter can return entries for that overlay
 (compare `point.y` with `cell.chart.convertToPixel({ value }, { paneId: 'candle_pane', absolute: true }).y`).
+
+## Wrapping the datafeed
+
+A module that makes symbols of its own out of the host's symbols stands between the
+terminal and the datafeed: `datafeed(feed, { C, T })` gets the host's datafeed (or the
+wrapper of a module set up earlier) and returns one with the same methods —
+`resolveSymbol`, `getBars`, `searchSymbols`. The terminal calls it once, before the
+first symbol is resolved; the result is what `ctx.symbolInfo`, `ctx.fetchBars`, the
+loader of every chart, merged custom intervals and the symbol search use. `T` is the
+module's translator (`setup` has not run yet). A wrapper that throws, or returns
+something without `resolveSymbol` and `getBars`, is reported and left out.
+
+Rules:
+
+- pass every reference that is not yours to the datafeed unchanged, and keep its
+  other methods (`{ ...feed, … }`);
+- your references must not look like the host's: give them a prefix a plain reference
+  cannot have, and make `calc.okRef` accept them (the core does it for `=` — the one
+  case so far);
+- ask the host for bars only through its `getBars`, with the interval, `before` and
+  `limit` you were asked for: the host's rules (delays for guests, caps, caches) stay
+  in force by themselves.
+
+The built-in example is `features/ratio.js` — charts of an expression of symbols
+(`SBER/IMOEX`, docs/API.md, "Expressions"): `resolveSymbol` of `=RU:SBER/VIZ:IMOEX`
+is built from the infos of `RU:SBER` and `VIZ:IMOEX`, `getBars` asks for both and
+combines them, `searchSymbols` adds a row for a typed expression.
 
 ## State
 
@@ -414,8 +450,11 @@ Transient data (caches, timers) does not belong in the state — keep it in a
 | `ui.icons` | Built-in icons: `trash`, `plus`, `search`, `lock`, `hide`, `undo`, `redo`… |
 | `ui.topButton({ icon, title, label, side, priority, onClick })` | A button in the top bar; `side: 'right'` puts it next to snapshot and CSV. `onClick(button, activeCell)`. Returns the button. When the bar is short of room the `label` text is dropped and then the button moves to the “More” menu — a button needs an `icon` and a `title`; `priority` (0–100, 50 by default) says how long it stays, see [The top bar](#the-top-bar) |
 | `ui.add(slot, node, { priority })` | Put your own element into a slot, see below. Returns the node. `priority` — for the two top bar slots, as for `topButton` |
-| `ui.openPop(anchor, className, fill, onClose?)` | A popup under `anchor` (`fc-menu` — a menu, `fc-pop-side` — to the right of the anchor). `fill(box)` builds the content. A second call with the same anchor closes it (returns `null`). Closes on Esc and on a click outside |
-| `ui.openDialog(className, fill, onClose?)` | A window in the middle of the terminal |
+| `ui.openPop(anchor, className, fill, onClose?)` | A popup under `anchor` (`fc-menu` — a menu, `fc-pop-side` — to the right of the anchor). `fill(box)` builds the content. A second call with the same anchor closes it (returns `null`). Closes on Esc and on a click outside. A popup is never taller than its room — inside the terminal, the part of the terminal that is on screen (the terminal cuts off what goes past its edges); in the layer above the page, the window: a longer one gets that height and scrolls inside, and a popup inside the terminal never starts above the terminal's top (`popCap`, `popRoom`, `popTop` in `embed.js`). A popup filled after it opened (content from the server) is sized and placed again when its height changes |
+| `ui.openDialog(className, fill, onClose?)` | A window in the middle of the terminal; it closes on a click outside, like a popup |
+| `ui.openWindow(key, className, fill, { onClose?, handle?, dock? })` | A window that stays open while the user works with the chart: a click outside does not close it, Esc inside it does (Esc elsewhere drops the drawing tool first and then closes the window opened last). Moved by the element `handle` (a selector inside the window; its first child without one), resized by its corner; its place and size are kept in the state (`opts.wins[key]`, shares of the terminal) and come back next time. One window per `key` (`[a-z][a-z0-9-]*`): opening it again replaces it. Returns the element, `element.close()` closes it. Build the whole content inside `fill`: the window is placed by the size of what it shows. On a phone (a browser window up to 640 px) and in the layer above the page (embedded) it is a plain dialog of your styles — `features/scripts.js` makes it the whole screen there. The editor of “My indicators” and the settings window of an indicator are such windows. `dock: true` adds a button “Pin to the right” to the header (before its last button, the cross): a pinned window becomes a column to the right of the charts — they narrow and are resized, the window is not moved by its header, its left edge changes the width (20–70% of the terminal); one pinned window at a time, kept in the state (`opts.dock = [key, share]`) and pinned again when opened next time. A terminal narrower than 760 px shows it floating (the button hides) and pins it again once wider; on a phone there is no button. The editor of “My indicators” can be pinned |
+| `ui.closeWindow(key)` | Close that window |
+| | `openWindow` takes two more buttons for its header (before the cross, with the pin): `expand: true` — “Expand”: the window over the whole terminal and the terminal over the whole browser window (as “Fill the browser window” of the top bar does), the same button gives the place and the size back; `popout: true` — “Open in a separate window”: the same window, its elements with their handlers, moves into a small window of the browser (`window.open`, the styles of the page and the theme go with it) — to keep it on a second monitor; whatever the module does there is done in this page as before, closing that window closes this one, “Back to the terminal” brings it back. There is no `popout` on a phone, on a touch screen and on an embedded chart. Ask the user from the window the element is in: `box.ownerDocument.defaultView.confirm(…)`, not `confirm(…)` — the latter shows in the other window. On a touch screen every free window has a corner a finger can take (CSS `resize` has no handle for touch). The editor of “My indicators” has both |
 | `ui.closePop()` | Close the popup or dialog |
 | `ui.searchSymbol(anchor, onPick)` | The symbol search box of the terminal under `anchor`. `onPick(ref)` gets the chosen symbol and the chart stays as it is (the watchlist and the comparison add symbols this way); without `onPick` the active chart opens the symbol. Returns the popup — you may put a block of your own into it — or `null` when the call closed an open one |
 | `ui.sidePanel({ title, width, cls })` | A panel in the dock to the right of the charts (on a phone it slides over them). Returns `{ box, head, show(yes), toggle(), shown, onToggle }`: fill `box`, toggle from your button, `onToggle(open)` tells you when the user closes it |
@@ -466,6 +505,7 @@ the `priority` of its button:
 | 45 | scripts (“My indicators”) |
 | 42 | *the row of intervals turns into a drop-down* |
 | 40 | marks |
+| 35 | paper (“Paper trading”) |
 | 30 | share |
 | 25 | snapshot |
 | 20 | tester (“Strategy tester”) |
@@ -490,6 +530,31 @@ two forms; the answer is the form of every item (`'full'`, `'compact'`, `'more'`
 shell measures the buttons and applies the classes `fc-compact` (no label) and `fc-off`
 (in the menu) on every change of the width or of the bar's content.
 
+### The bottom bar
+
+The bottom bar does not scroll either. It holds the ranges (`features/ranges.js`, slot
+`bottom`), “Go to latest” and the scales. When the row of ranges does not fit (a phone),
+the module turns it into one drop-down button, “Period”, the way the row of intervals
+becomes a list on the top bar: it removes the class `fc-compact`, compares the bar's
+`scrollWidth` with its `clientWidth` (`rangesFit`) and sets the class again if the row
+is too wide — on every `resize` of the chart. A module that puts a control into the
+bottom bar (slots `bottom` and `bottom-right`) keeps it small: an icon with a title, not
+a row of buttons.
+
+### Small charts: the legends
+
+What fits one large chart covers a small one. The core shows the legends of a small
+chart in a shorter form by itself (`LEGEND_FIT`, `narrowChart`, `tightPane` and
+`fitTooltip` in `calc.js`):
+
+- a chart narrower than 480 px (a phone) shows the candle legend next to the crosshair
+  and without the title — as every chart of a layout does;
+- an indicator pane narrower than 420 px or lower than 56 px keeps the name, the
+  parameters and the buttons of each legend (gear, bell, cross), and its values only
+  while the crosshair is on the chart. The core wraps the indicator's own
+  `createTooltipDataSource` for that: an indicator a module registers keeps its legend
+  and gets the same rule.
+
 ## Drawing tools
 
 A drawing tool is an engine overlay plus an entry in the left toolbar:
@@ -504,12 +569,28 @@ setup(ctx) {
 }
 ```
 
-Groups: `lines`, `channels`, `fib`, `shapes`, `text`, `measure`; an unknown key makes a
-new group button. `text: true` asks the user for a text first (it arrives as
-`overlay.extendData`). The overlay name is letters and digits, 2–31 characters.
+Groups, in the order of the left toolbar: `lines`, `channels`, `pitchforks`, `fib`,
+`gann`, `patterns`, `shapes`, `text` (annotations), `measure` (forecast and
+measurement). A group without tools has no button. An unknown key makes a new group
+button at the end — name it with `ctx.tools.group(key, { title })`. A group opens a menu of
+its tools; `sub` (an English phrase, translated by your module) starts a section of that
+menu — "Elliott waves", "Cycles" — and every row has a star: the user's favourite tools
+float in a bar of their own over the charts, and the star button of the toolbar lists the
+favourites and the tools used last (`state.tl`). `text: true` asks the user for a text
+first (it arrives as `overlay.extendData`). The overlay name is letters and digits,
+2–31 characters.
 Whatever the user draws with the tool is saved with the symbol (`state.draw[ref]`:
-name, points as `[timestamp, price]`, text, color), restored on every chart of that
-symbol and covered by undo/redo, lock, hide and “remove all” — no code needed.
+name, points as `[timestamp, price]`, text, color, settings `s`, `lock`), restored on
+every chart of that symbol and covered by undo/redo, lock, hide and “remove all” —
+no code needed. The bar of a selected drawing and its menu (right click, or a long press
+with a finger) give every tool, with no code of yours: color (seven and any other), width
+and kind of line, the settings
+window, a lock of this drawing, copy and paste (Ctrl+C / Ctrl+V, onto another tab and
+another symbol too), duplicate, hide, bring to front and send to back, “remove all of
+this kind” and the list of drawings of the chart. A drawing of a tool the terminal does
+not have (a pack switched off, a newer version of the library) is kept in the list at its
+place, is not drawn and is shown in the list of drawings as “not available” with a button
+to remove it.
 
 List the names of the tools the module adds in its `tools` field
 (`export default { name: 'zigzag', tools: ['zigzag'], setup(ctx) { … } }`): the terminal
@@ -528,8 +609,10 @@ consequences for a tool that is more than a line:
   moves — give each a `timestamp` (`chart.convertFromPixel`), only that and `value`
   are saved. Keep the points consistent afterwards in `performEventPressedMove`; the
   engine also calls it once when a saved drawing is restored.
-- **Settings of one drawing** live in its text (`overlay.extendData`, a string of up
-  to 200 characters — pack them as `a=10000;r=1`, parse defensively). Give the tool
+- **Settings of one drawing** that the common settings do not cover live in its text
+  (`overlay.extendData`, a string of up to 200 characters — pack them as `a=10000;r=1`,
+  parse defensively). Width, line, fill, sides, a text, levels, visibility — the common
+  settings ([Settings of a drawing](#settings-of-a-drawing)) — need no code of yours. Give the tool
   `actions` — buttons on the bar of a selected drawing, next to the colors and
   “Delete”:
 
@@ -542,9 +625,11 @@ consequences for a tool that is more than a line:
   ] });
   ```
 
-`features/positions.js` (long and short position, price and date range) and
-`features/patterns.js` (Elliott waves, ABCD, XABCD, head and shoulders) are built this
-way and are the examples to read.
+`features/positions.js` (long and short position, price and date range),
+`features/patterns.js` (Elliott waves, ABCD, XABCD, head and shoulders) and
+`features/fibchannel.js` (the Fibonacci channel: levels, bands in theme colors, labels
+that give way on small charts, the side buttons of the channels reused through
+`extendActions` of `features/channels.js`) are built this way and are the examples to read.
 
 A module may also put a button on the bar of drawings it did not add — the core's
 lines and shapes, the tools of other modules:
@@ -557,12 +642,30 @@ ctx.tools.action(['segment', 'rayLine', 'rect'], {
 });
 ```
 
+The `onClick` of such a button gets `setText` too, as the `actions` of a tool do.
+The same button is an item of the drawing's menu (right click, long press): there `button`
+is a spot at the pointer to anchor a popup to, so open your popup at `button` and do not
+read its size or classes.
+`off: true` shows the button dimmed (`aria-disabled`) — the drawing has no such thing yet;
+the click still reaches `onClick`, which should say why (`features/alerts.js` puts a
+dimmed bell on the Fibonacci channel, which an alert cannot follow yet, instead of no bell
+or an error).
 `drawing` is the saved form of the selected drawing (`{ n, p: [[timestamp, price]], t?, c? }`) —
 what the `drawings` event will later show in its `prev` and `next` lists, so a module
 can tell that "its" drawing was moved or removed (`features/alerts.js` keeps an alert
 with the line it was set on this way). An overlay template is registered once per page for
 all terminals on it: look up what belongs to one chart (translator, colors, the cell)
 by the `chart` the engine passes — a `WeakMap` filled on `cell:create`.
+
+A module may also change how a tool that exists already is drawn: register an overlay
+template under the tool's own name (`ctx.K.registerOverlay({ name: 'parallelStraightLine', … })`
+replaces the engine's template for every chart of the page). The tool keeps its name, so
+saved drawings, shared charts and alerts on them keep working; keep `totalStep` and the
+default figures of the original, read the drawing's settings from `overlay.extendData`
+and switch them with `ctx.tools.action` and `setText` — the text is where the settings
+of one drawing live, and an empty text must mean the old look or the default.
+`features/channels.js` does this for the channels: their sides (“Extend left”,
+“Extend right”) are `l=1;r=0` in the text of the drawing.
 
 Overlays your module creates **itself** (level lines, marks, alert lines) must not mix
 with the user's drawings: give them your own `groupId`, re-create them on `cell:ready`
@@ -573,6 +676,129 @@ get it from a provider:
 cell.chart.removeOverlay({ groupId: 'levels' });
 cell.chart.createOverlay({ name: 'horizontalStraightLine', groupId: 'levels', lock: true, points: [{ value: 105.5 }], styles: { line: { color: ctx.theme.color('--fc-up', '#2ebd85') } } });
 ```
+
+## Settings of a drawing
+
+Every drawing may carry settings — `s` in its saved form, `{ n, p, t?, c?, lock?, s? }`.
+Only what differs from the tool's own look is stored; a drawing without `s` looks
+exactly as before settings existed (docs/API.md, "Drawing settings", has the fields):
+
+| Field | |
+|---|---|
+| `w`, `d` | Line width 1–4 px; `1` dashed, `2` dotted |
+| `f`, `a`, `bg` | Fill color, its opacity 0–100; `bg` — the fill on (`1`) or off (`0`); no field — the tool's `bgDefault` (no `bgDefault`: off for a tool with levels, on for the others). The box "Fill" / "Background" of the window shows exactly `bg ?? bgDefault`, and the template draws by the same rule (`backgroundOn(meta, s)` in `draw-ui.js`); a drawing saved before keeps its look |
+| `l`, `r` | `1`/`0`: the drawing goes on to the left / right edge (lines by their default; the rectangle — off by default, its sides then reach the edge: `rectCorners` in `draw-style.js`) |
+| `tx`, `ta`, `tb` | A text on the drawing, its place along (`l`, `c`, `r`) and side (`t`, `m`, `b`) |
+| `ts`, `bo`, `it`, `fr` | Text size 10–28, bold, italic, a frame — of `tx` and of a text tool's own text |
+| `lv`, `rv`, `lb` | Levels `[[value, '#rrggbb' or '', 1 shown / 0 not]]` (up to 24), counted from the other end, labels off |
+| `iv` | The interval groups it shows on, a mask of `C.DRAW_IV` (seconds … months); no field — all |
+| `h`, `z` | Hidden; its layer, −9 … 9 |
+
+A drawing without its own width is 1 px (`LINE_WIDTH` in `draw-style.js`), the width of
+the engine's last-price line. Handles of a selected drawing are small dots with a wider ring
+of no color that still counts as the handle (`handleStyle`: 6 px for a mouse, 14 px for a
+finger). The core applies width, line kind and fill to the engine styles of the drawing, hides it
+by `h` and `iv`, sets its layer and, for a tool that declares `text`, draws `tx` along its
+first two points. Everything else a tool reads itself. A tool says which settings the
+window offers:
+
+```js
+ctx.tools.add('pitchforks', {
+  name: 'pitchfork', title: T('Pitchfork'), icon,
+  sub: 'Andrews',                         // section of the group menu (a phrase of your module)
+  settings: ['line', 'extend', 'text', 'levels', 'fill'],   // 'line' (default), 'fill', 'extend', 'text', 'levels', 'font'
+  levels: [[0.5, '', 1], [1, '', 1], [1.5, '', 0]],          // the defaults of the Levels list
+  ends: [0, 1],                           // the sides it goes on to by default (for 'extend')
+  bgDefault: 1,                           // the fill by default: 1 — on, 0 — off (no field: off with levels, on without)
+});
+```
+
+and draws with them in its template:
+
+```js
+createPointFigures: ({ chart, overlay, coordinates, bounding }) => {
+  const { s, color, width, dash, levels } = ctx.tools.look(chart, overlay);
+  // levels — [{ v, color, on }]: the user's list or your defaults, already turned over by `rv`
+  return levels.filter((x) => x.on).map((x) => ({ type: 'line', attrs: …, styles: { color: x.color || color } }));
+}
+```
+
+`look` works while the drawing is being put too (then it carries the tool's default look,
+which the user saves with "Save as default" — `state.dt[tool]`). The pure helpers of the
+core are in `draw-style.js`: `extendLine` (a line cut to the pane, extended on either
+side), `levelsOf`, `lineText`, `textBoxStyles` (size, bold, frame and background of a
+text), `rgbaOf`, `dashOf`. A text tool (`text: true`, or the settings `font`) gets size,
+bold, italic, frame and background in its window — read them with `textBoxStyles(s, color)`.
+
+### Points tied to the screen
+
+A note pinned to the corner of a chart does not move with the candles. A tool with
+`anchor: 'screen'` saves its points as `[null, null, x, y]` — shares 0…1 of the width
+and height of the price pane — instead of `[timestamp, price]`. The core turns them into
+engine points when it draws them, puts them back in place when the chart scrolls,
+zooms or changes size, and turns the points the user moved back into shares. Your
+template gets ordinary pixel coordinates. The settings window shows them as x % and y %.
+Normalizers (the browser, the account backend, a shared chart) keep only shares within
+0…1; an old version of the library drops such points.
+
+## A pack of drawing tools
+
+A tool nobody has drawn yet does not have to be downloaded with the terminal. A pack is
+a module whose tools stand on the toolbar from the start and whose code comes with
+`import()` when the user picks one of them, opens their group (the menu fetches the
+packs of the group while it is open), or a chart has such a drawing (a saved layout, a
+shared chart, a template). Unlike a lazy module (below), a pack may register drawing
+tools: the drawings of its tools wait in the list until it arrives and then go on the
+charts at their place.
+
+Three files and one line:
+
+```js
+// src/features/pitchforks.tools.js — small, loaded with the terminal
+export default {
+  name: 'pitchforks',
+  order: 610,
+  tools: [
+    { group: 'pitchforks', sub: 'Andrews', name: 'pitchfork', title: 'Pitchfork', icon: '<path d="…"/>', settings: ['line', 'levels'] },
+    // … every tool of the pack: group, name, the English title, the inner markup of a 20×20 icon
+  ],
+  strings: { ru: { Pitchfork: 'Вилы Эндрюса', Andrews: 'Эндрюс' }, es: { … }, fr: { … } },   // titles and sections only
+};
+```
+
+```js
+// src/features/pitchforks.js — the module itself: overlays and ctx.tools.add for the same names
+export default {
+  name: 'pitchforks', strings, css,
+  setup(ctx) {
+    ctx.K.registerOverlay({ name: 'pitchfork', … });
+    ctx.tools.add('pitchforks', { name: 'pitchfork', title: ctx.T('Pitchfork'), icon: ctx.ui.icon('<path d="…"/>'), settings: ['line', 'levels'], levels: […] });
+  },
+};
+```
+
+```js
+// src/draw-packs.js — one line per pack
+import pitchforksDecl from './features/pitchforks.tools.js';
+export const pitchforks = drawPack({ ...pitchforksDecl, load: () => import('./features/pitchforks.js') });
+```
+
+A pack may also draw a tool the terminal has already — register an overlay template
+under the tool's own name, as `features/draw-shapes.js` does for the brush (thinning and
+a budget of points). Name such tools in the declaration, `takes: ['brush']`: the tool then
+waits for the pack like the pack's own tools — picked from its group, the favourites, the
+recent tools or a key, it is not active until the pack is set up, and its saved drawings go
+on the charts after that — so the old template never draws in the pack's place. With the
+pack switched off the tool is the terminal's own again, at once.
+
+The pack is a module like any other: the host switches it off with
+`features: { pitchforks: false }` (then its tools are not on the toolbar and the drawings
+made with them are kept, not drawn), it counts in `toolsOf(features)` by the names of
+`tools`, its `setup` runs late with the same `ctx`. Its declaration and its `ctx.tools.add`
+calls must agree: a declared tool the module never adds stays a button that starts
+nothing. A pack that fails to load is reported; the rest of the terminal goes on and the
+pack is tried again on the next pick. Do not import the module file from anything the
+terminal loads at start — the test of the page preload checks it.
 
 ## Indicators
 
@@ -595,7 +821,7 @@ rows of the dialog instead of `name` — for indicators whose name is a generate
 `'volatility'` or `'levels'`; without it an indicator over the price goes to “Trend”
 and one with a pane of its own to “Oscillators”.
 
-Most of the hundred built-in indicators live in a pack that the terminal fetches on
+Most of the 107 built-in indicators live in a pack that the terminal fetches on
 demand (`indicators.js`: when the Indicators dialog opens or a chart asks for one of
 them — [API.md](API.md#indicators)). Until it arrives such an indicator is known
 (`ctx.indicators.has('PIVOT')` is true, a template keeps it) but not drawn yet; the
@@ -622,12 +848,34 @@ ctx.indicators.register({
 });
 ```
 
-An icon of your own in the legend of every indicator the user added, between the gear
+The legend of an indicator the user added has its buttons right after the name and the
+parameters (they do not move with the values): the settings, the eye that hides the
+indicator without removing it, your icons, the cross. The settings button opens the
+settings window of the indicator (parameters, the color, width, kind and dash of every
+line); an indicator of yours with a `settings` window gets a “More settings…” button
+there (`settingsTitle: ctx.T('Code')` names it otherwise), and one without lines the
+window could restyle (it draws everything itself, like the volume profile) goes straight
+to its own window — unless it gives `fields(cell, entry, box, refresh)`: then the window
+and the “On this chart” row of the Indicators dialog show the fields this function puts
+into `box` instead of the gear (the scripts of “My indicators” show their `input()` there,
+and “Code” opens the editor). A click on a line of an indicator on the chart picks it
+(module `pick`): the marks along the line, a little menu “Settings · Hide · Remove” —
+`ctx.indicators.settings/hide/remove` — and a double click opens the settings window; a
+module whose double click on a pane means something else (`features/maximize.js`) asks
+`ctx.pipe('maximize:skip', false, cell, { x, y, touch })` first. The look of the lines is put over
+your figures, their own `styles` functions included: keep the keys of your figures
+stable — the look is kept by key.
+
+An icon of your own in the legend of every indicator the user added, between the eye
 and the cross, is `ctx.indicators.legendButton({ id, path, onClick })`: `path` is a
 stroke path in a 12×12 box (the legend is drawn on the canvas), `onClick(cell, entry,
 indicator)` gets the chart, the indicator's item in `cell.st.inds` and the engine's
 indicator object (`name`, `calcParams`, `figures`, `result`). The alerts module puts
-its bell there.
+its bell there. An optional `when(cell, entry)` is asked at each frame of the legend:
+falsy leaves the icon out of this legend, a string is the path to draw now (an icon
+with two states), anything else draws `path`; an error in it only hides the icon. The
+maximize module shows its icon so — only to fingers (a coarse pointer or a window
+narrower than 480 px), «unfold» or «back».
 
 For custom drawing pass `template` — a raw KLineChart indicator template
 (`figures`, `calc`, `draw`…) instead of `lines` and `calc`. A template with
@@ -783,19 +1031,26 @@ adds that part, and only that part, as its **extras** in the same filter:
 ctx.filter('share:payload', (payload, cell) => ({ ...payload, x: { ...payload.x, [ctx.name]: onlyWhatThisChartNeeds(cell) } }));
 ```
 
-`payload.x` is `{ <module name>: plain JSON }`: up to 8 modules and 65,536 characters
+`payload.x` is `{ <module name>: plain JSON }`: up to 8 modules and 131,072 characters
 of JSON together (`SHARE_LIMITS`), so keep a cap of your own (the scripts module sends
-at most 48,000 bytes of texts, drops the indicators whose script did not fit from the
+at most 120,000 bytes of texts, drops the indicators whose script did not fit from the
 shared chart and says so: strings in `payload.notes` are shown in the share menu and
-are not sent). On the other side the extras arrive twice:
+are not sent).
+
+With “Whole tab” the payload has `tab: { layout, on, cells, draw }` as well: the other
+charts of the tab in their order (`cells[on]` is `null` — that one is `payload.cell`),
+and the drawings of their symbols. The filters get the payload once, with the active
+chart as `cell`; a module whose extras depend on what stands on the charts looks at
+`payload.tab.cells` too (the scripts module sends the texts of the scripts of every
+chart of the tab and strips a left-out indicator from all of them). On the other side the extras arrive twice:
 
 - a viewer terminal built with `shareState(payload)` gets them as its own
   `state.x[<name>]` — through your `state.norm`, so give the extras the shape of your
   slice;
 - when the chart is added to the user's layout (`chart.share.open`), the filter
   `share:accept` runs before the tab is created: take your extras in (merge, do not
-  duplicate what the user already has) and return the payload with `cell` adjusted to
-  what you kept:
+  duplicate what the user already has) and return the payload with `cell` — and, for a
+  shared tab, `tab.cells` — adjusted to what you kept:
 
 ```js
 ctx.filter('share:accept', (payload) => {
@@ -839,9 +1094,21 @@ The terminal starts with a light **stand-in** under the module's name:
 - **The state slice.** Until the module is in memory the stored slice passes a shape
   check only (`keep`; the core still caps its size by `max`). When the module arrives,
   its real normalizer takes over and what is already in the state is run through it.
+- **The slice of a chart** (`cell`): a module that keeps data with a chart (`cell.x[name]`)
+  gives the stand-in the normalizer of that slice — a small pure function from a light
+  file (`src/lazy-state.js`), not from the module — so a saved chart keeps it until the
+  module arrives (`features/signals.js`).
 - **Public methods** (`methods`): before the module is loaded each of them loads it and
   returns a promise of the real result; `chart.<name>.load()` waits for the module.
   Afterwards they are the module's own methods.
+- **Indicators** (`indicators: ['OI']`): the names of the indicators the module
+  registers. A chart that already has one of them — a saved layout, a shared chart, a
+  template — wakes the module, and gets the indicator drawn once the module is set up,
+  with no click (`features/open-interest.js`). A module with no button of its own still
+  gives the stand-in a dictionary (`strings`): its own phrases are poured into it.
+- **A provider it needs** (`needs: 'orderbook'`): a module that shows only what the
+  host gives. Without that provider the stand-in sets up nothing — no button, no
+  methods — and the module is never loaded (`features/orderbook.js`).
 - **When it loads**: on a click on the button, on an event named in `wake` (its
   function runs once the module is set up — here the Indicators dialog is redrawn with
   the module's group), on a call of a public method, or at once when `eager(slice)`

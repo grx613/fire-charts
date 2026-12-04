@@ -20,17 +20,28 @@ import * as C from './calc.js';
 import * as IV from './intervals.js';
 import { LOCALES } from './i18n.js';
 import * as PL from './plugins.js';
+import * as DS from './draw-style.js';
+import * as DRAW_PACKS from './draw-packs.js';
 import * as BUILTIN from './features/index.js';
 import * as LAZY from './lazy.js';
 import * as EM from './embed.js';
+import * as TC from './touch.js';
+import * as WH from './wheel.js';
+import * as PS from './price-scale.js';
+import * as CV from './chart-view.js';
+import { isExprRef, parseExprRef, exprText } from './expr.js';
 
-export const VERSION = '0.3.0';
+export const VERSION = '0.4.0';
 export { C as calc, LOCALES };
 /**
  * Built-in feature modules: features/index.js and the ones that load on
  * demand (lazy.js) — a module listed in both is taken from the first.
  */
-export const FEATURES = [...Object.values(BUILTIN), ...Object.values(LAZY).filter((lazy) => !Object.values(BUILTIN).some((f) => f?.name === lazy.name))];
+export const FEATURES = [...Object.values(BUILTIN), ...[...Object.values(LAZY), ...Object.values(DRAW_PACKS)].filter((lazy) => !Object.values(BUILTIN).some((f) => f?.name === lazy.name))];
+// The settings of a drawing for an overlay template: the engine passes the
+// chart, the chart leads to its terminal (several terminals may share a page
+// and one template). Filled for every chart a terminal creates
+const DRAW_OF = new WeakMap();
 
 // How often the last candles are asked again, ms: intervals of seconds, of minutes and hours, of days and longer
 const DEFAULT_POLL = { second: 2000, intraday: 20_000, daily: 60_000 };
@@ -43,7 +54,7 @@ export async function createFireChart(root, opts = {}) {
   const K = opts.klinecharts || globalThis.klinecharts;
   if (!root) throw new Error('fire-charts: container element is required');
   if (!K) throw new Error('fire-charts: KLineChart engine not found (load vendor/klinecharts.min.js or pass options.klinecharts)');
-  const feed = opts.datafeed;
+  let feed = opts.datafeed;
   if (!feed || typeof feed.resolveSymbol !== 'function' || typeof feed.getBars !== 'function') throw new Error('fire-charts: options.datafeed with resolveSymbol() and getBars() is required');
   const lang = opts.locale || 'en';
   const L = { ...LOCALES.en, ...(LOCALES[lang] || {}), ...((opts.locales || {})[lang] || {}) };
@@ -69,6 +80,19 @@ export async function createFireChart(root, opts = {}) {
   };
   // Feature modules of this terminal and the bus they talk through (docs/FEATURES.md)
   const features = PL.resolveFeatures(FEATURES, opts, (f, why) => report(new Error(`feature "${String(f?.name || '?')}" skipped: ${why}`), 'features'));
+  // A module may stand between the terminal and the datafeed (docs/FEATURES.md,
+  // "Wrapping the datafeed"): symbols of its own made of the host's ones —
+  // expression charts, features/ratio.js. A wrapper that fails is left out
+  for (const f of features) {
+    if (typeof f.datafeed !== 'function') continue;
+    try {
+      const own = opts.features?.[f.name];
+      const wrapped = f.datafeed(feed, { C, T: PL.translator(lang, L.strings || {}, opts.strings || {}, f), config: own && typeof own === 'object' ? own : {} });
+      if (wrapped && typeof wrapped.resolveSymbol === 'function' && typeof wrapped.getBars === 'function') feed = wrapped;
+    } catch (e) {
+      report(e, `feature ${f.name}: datafeed`);
+    }
+  }
   const bus = PL.createBus(report);
   const { on, emit, filter, pipe } = bus;
   for (const [name, fns] of Object.entries(opts.on || {})) for (const fn of [].concat(fns)) on(name, fn);
@@ -118,11 +142,14 @@ export async function createFireChart(root, opts = {}) {
               return null;
             }
           },
+          // false — the browser did not keep it (storage closed or full): the status line says so
           save: (st) => {
             try {
               localStorage.setItem(storageKey, JSON.stringify(st));
+              return true;
             } catch {
               // storage is closed or full: keep working until the tab is closed
+              return false;
             }
           },
         };
@@ -140,35 +167,133 @@ export async function createFireChart(root, opts = {}) {
   // backend does not take a state this big, 'fail' — it could not be reached.
   // sync.save() says so by resolving to { ok: false, reason? } (a Response
   // with ok: false counts too) or by rejecting; the status line tells the
-  // user, and a failed save is tried once more a little later.
+  // user. The state is in the browser storage before it is sent, so a failed
+  // save loses nothing: it is tried again — after 30 s, 1, 2, 4 and then every
+  // 5 minutes, at once when the browser says it is online again, and on the
+  // next visit (the local state is fresher than the account's and goes up by
+  // itself). A send that is waiting goes out when the page is hidden or closed.
+  // Two answers stop the sending for the rest of the visit, the state staying
+  // in the browser: 'login' — the sign-in has expired (after signing in again
+  // the fresher browser state goes up by itself, as on any visit); 'stale' —
+  // the account has a newer state from another device: this tab does not send
+  // its own over it, and after a reload the account's state opens (a mark in
+  // the browser storage — staleKey — makes it win over this tab's later edits,
+  // which the status line says are kept only here).
   let syncIssue = '';
-  let retried = false;
+  const STOP = new Set(['login', 'stale']);
+  const staleKey = opts.storage || opts.storage === null ? null : `${storageKey}-stale`;
+  const markStale = (at) => {
+    if (!staleKey) return;
+    try {
+      localStorage.setItem(staleKey, String(at));
+    } catch {
+      // storage closed: the fresher of the two wins on the next visit, as before
+    }
+  };
+  const staleMark = () => {
+    if (!staleKey) return 0;
+    try {
+      return Number(localStorage.getItem(staleKey)) || 0;
+    } catch {
+      return 0;
+    }
+  };
+  const clearStale = () => {
+    try {
+      if (staleKey) localStorage.removeItem(staleKey);
+    } catch {
+      // nothing to clear
+    }
+  };
+  // Whose state the browser keeps: 'acct' — it was opened signed in, 'guest' —
+  // signed out (a guest's edits). On sign-in a guest's state never goes over a
+  // state the account already has, however fresh its time: it was built
+  // without the account's tabs and lists, and replacing the account with it
+  // lost them (a reader, 03.12.2026). The account opens instead; a guest's
+  // state goes up only into an account that has none yet. No mark (storage
+  // closed or cleared) counts as a guest. A host's own storage keeps no mark:
+  // the fresher of the two wins, as before.
+  const ownerKey = staleKey ? `${storageKey}-owner` : null;
+  const ownerMark = () => {
+    if (!ownerKey) return 'acct';
+    try {
+      return localStorage.getItem(ownerKey) || '';
+    } catch {
+      return '';
+    }
+  };
+  const markOwner = (who) => {
+    try {
+      if (ownerKey) localStorage.setItem(ownerKey, who);
+    } catch {
+      // storage closed: the next sign-in opens the account's state
+    }
+  };
+  // The browser storage did not take the state (closed or full)
+  let localIssue = false;
+  let fails = 0;
   const SYNC_RETRY_MS = 30_000;
+  const SYNC_RETRY_MAX = 300_000;
+  const send = () => {
+    postTimer = 0;
+    const sent = state.at;
+    Promise.resolve()
+      .then(() => sync.save(state))
+      .then(
+        (r) => {
+          if (!r || r.ok !== false) return '';
+          if (r.reason === 'size' || r.reason === 'login') return r.reason;
+          // The account answered with what it has: newer than what was sent — another device
+          // (the same state sent again after a lost answer comes back with the same time: saved)
+          if (r.reason === 'stale') return Number(r.at) > sent ? 'stale' : '';
+          return 'fail';
+        },
+        () => 'fail'
+      )
+      .then((issue) => {
+        if (gone || STOP.has(syncIssue)) return;
+        if (issue === 'stale') markStale(sent);
+        fails = issue === 'fail' ? fails + 1 : 0;
+        // A newer change already waits for its own send — that one is the retry
+        if (issue === 'fail' && !postTimer) post(Math.min(SYNC_RETRY_MS * 2 ** (fails - 1), SYNC_RETRY_MAX));
+        if (issue === syncIssue) return;
+        syncIssue = issue;
+        if (STOP.has(issue)) {
+          clearTimeout(postTimer);
+          postTimer = 0;
+        }
+        renderStatus();
+      });
+  };
   const post = (delay = opts.syncDelay ?? 3000) => {
     clearTimeout(postTimer);
-    if (!me || !sync?.save) return;
-    postTimer = setTimeout(() => {
-      Promise.resolve()
-        .then(() => sync.save(state))
-        .then(
-          (r) => (r && r.ok === false ? (r.reason === 'size' ? 'size' : 'fail') : ''),
-          () => 'fail'
-        )
-        .then((issue) => {
-          if (issue === 'fail' && !retried) {
-            retried = true;
-            post(SYNC_RETRY_MS);
-          } else if (issue !== 'fail') retried = false;
-          if (issue === syncIssue) return;
-          syncIssue = issue;
-          renderStatus();
-        });
-    }, delay);
+    postTimer = 0;
+    if (!me || !sync?.save || STOP.has(syncIssue)) return;
+    postTimer = setTimeout(send, delay);
+  };
+  // Page hidden or closed: what waits goes out now (the host keeps the request
+  // alive after the page is gone — keepalive in its fetch)
+  const flush = () => {
+    if (!postTimer || !me || !sync?.save) return;
+    clearTimeout(postTimer);
+    send();
+  };
+  const onHide = () => {
+    if (document.visibilityState === 'hidden') flush();
+  };
+  const onOnline = () => {
+    if (syncIssue === 'fail') post(0);
+  };
+  const keepLocal = () => {
+    const bad = storage.save(state) === false;
+    if (bad === localIssue) return;
+    localIssue = bad;
+    renderStatus();
   };
   const save = () => {
     state.at = Date.now();
     emit('state:save', state);
-    storage.save(state);
+    keepLocal();
     post();
   };
   const tab = () => state.tabs.find((t) => t.id === state.cur) || state.tabs[0];
@@ -203,6 +328,21 @@ export async function createFireChart(root, opts = {}) {
       // storage is closed or full: the memory lives until the page is closed
     }
   };
+  // The view of each chart set by hand — the width of the candles, the place in
+  // the history, a price range — outlives the chart (chart-view.js): another tab
+  // and back, a hidden page the browser dropped and loaded again. Memory of this
+  // terminal plus the session storage of the browser tab (its own key next to
+  // the state); not a part of the state: another device opens as before.
+  // An embedded chart fits its candles itself (embed.bars) and keeps nothing.
+  const viewKey = EMB || opts.storage || opts.storage === null ? null : `${storageKey}-view`;
+  let views = new Map();
+  if (viewKey) {
+    try {
+      views = CV.normViews(JSON.parse(globalThis.sessionStorage?.getItem(viewKey) || 'null'));
+    } catch {
+      // no session storage or junk in it: the charts open with their default view
+    }
+  }
   const isMissing = (ref) => {
     const at = missing.get(ref);
     if (at === undefined) return false;
@@ -210,6 +350,21 @@ export async function createFireChart(root, opts = {}) {
     missing.delete(ref);
     keepMissing();
     return false;
+  };
+  // A short name for tabs (SymbolInfo.tab): a symbol whose ref is a long code
+  // (an ISIN) is named on its tab as the datafeed asks, not by the code
+  const tabNames = new Map();
+  const noteTabName = (ref, j) => {
+    const name = typeof j?.tab === 'string' ? j.tab.trim().slice(0, 24) : '';
+    if (!name || tabNames.get(ref) === name) return;
+    tabNames.set(ref, name);
+    // Before the tab bar is built (the first symbols resolve during start-up)
+    // there is nothing to redraw: the bar is drawn with the name later
+    try {
+      renderTabs();
+    } catch {
+      // not built yet
+    }
   };
   const symbolInfo = (ref) => {
     if (isMissing(ref)) return Promise.resolve(null);
@@ -225,7 +380,7 @@ export async function createFireChart(root, opts = {}) {
                 missing.set(ref, Date.now());
                 if (missing.size > MISSING_MAX) missing.delete(missing.keys().next().value);
                 keepMissing();
-              }
+              } else noteTabName(ref, j);
               return j ? { ref, sym: ref, name: '', ...j } : null;
             },
             () => {
@@ -237,7 +392,12 @@ export async function createFireChart(root, opts = {}) {
     }
     return infoCache.get(ref);
   };
-  const shortRef = (ref) => (ref.includes(':') ? ref.slice(ref.indexOf(':') + 1) : ref);
+  const plainShort = (ref) => (ref.includes(':') ? ref.slice(ref.indexOf(':') + 1) : ref);
+  // An expression ('=RU:SBER/VIZ:IMOEX', expr.js) is shown without its markets: 'SBER/IMOEX'
+  const shortRef = (ref) => {
+    const e = isExprRef(ref) ? parseExprRef(ref) : null;
+    return e ? exprText(e.tree, plainShort) : plainShort(ref);
+  };
 
   // ---------------------------------------------------------------- theme
   // Chart colors are read from CSS variables on the container (--fc-bg,
@@ -274,9 +434,10 @@ export async function createFireChart(root, opts = {}) {
   let kindsLoad = null;
   const X_PATH = 'M3 3 L9 9 M9 3 L3 9';
   const CARET = '<svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3.500l3 3 3-3"/></svg>';
-  const GEAR_PATH = 'M6 3.2 A2.8 2.8 0 1 0 6 8.8 A2.8 2.8 0 1 0 6 3.2 M6 0.5 V2 M6 10 V11.5 M0.5 6 H2 M10 6 H11.5';
   // Icons feature modules put into the legend of an indicator, between the gear and the cross (ctx.indicators.legendButton)
   const legendButtons = [];
+  // A finger may press here (any coarse pointer, a touch laptop too): handles of drawings get a wider hit zone
+  const coarseTouch = () => Boolean(globalThis.matchMedia?.('(any-pointer: coarse)')?.matches);
   function themeStyles(type, multi = false) {
     const up = color('--fc-up', '#3fb950');
     const down = color('--fc-down', '#f85149');
@@ -292,7 +453,10 @@ export async function createFireChart(root, opts = {}) {
     const bodyUp = own ? 'transparent' : up;
     const bodyDown = own ? 'transparent' : down;
     const bodyFlat = own ? 'transparent' : text;
-    const feature = (id, path) => ({ id, position: 'right', marginLeft: 6, marginTop: 3, marginRight: 0, marginBottom: 0, paddingLeft: 1, paddingTop: 1, paddingRight: 1, paddingBottom: 1, size: 12, color: text, activeColor: strong, backgroundColor: 'transparent', activeBackgroundColor: alpha(strong, 0.12), borderRadius: 3, type: 'path', content: { style: 'stroke', path, lineWidth: 1.2 } });
+    // The buttons of a legend stand right after its name ('middle'), not after the changing values
+    // On a large chart they are 14 px, the settings button on a light plate of its own — a reader could not find
+    // it at 12 px; charts of a layout keep 12 px (C.legendButton)
+    const feature = (id, path) => ({ id, position: 'middle', marginLeft: 6, marginTop: 3, marginRight: 0, marginBottom: 0, borderRadius: 3, type: 'path', ...C.legendButton(id, multi, { text, strong, plate: alpha(strong, 0.1), active: alpha(strong, 0.16) }), content: { style: 'stroke', path, lineWidth: multi ? 1.2 : 1.4 } });
     const tipText = { size: 12, family: FONT, weight: 'normal', color: text, marginLeft: 8, marginTop: 4, marginRight: 4, marginBottom: 2 };
     const crossText = { color: bg, family: FONT, borderColor: strong, backgroundColor: strong };
     return {
@@ -322,7 +486,7 @@ export async function createFireChart(root, opts = {}) {
         bars: [{ style: 'fill', borderStyle: 'solid', borderSize: 1, borderDashedValue: [2, 2], upColor: alpha(up, 0.55), downColor: alpha(down, 0.55), noChangeColor: text }],
         lines: LINE_COLORS.map((c) => ({ style: 'solid', smooth: false, size: 1, dashedValue: [2, 2], color: c })),
         // Embedded: on a low chart the legends of indicators show next to the crosshair or not at all (EM.legendRule)
-        tooltip: { ...(EMB ? { showRule: legendsNow() } : {}), title: tipText, legend: { ...tipText, defaultValue: '—' }, features: [feature('gear', GEAR_PATH), ...legendButtons.map((b) => feature(`x-${b.id}`, b.path)), feature('close', X_PATH)] },
+        tooltip: { ...(EMB ? { showRule: legendsNow() } : {}), title: tipText, legend: { ...tipText, defaultValue: '—' }, features: [feature('gear', C.LEGEND_PATHS.gear), ...legendButtons.filter((b) => !b.when).map((b) => feature(`x-${b.id}`, b.path)), feature('close', X_PATH)] },
       },
       xAxis: { axisLine: { color: axis }, tickLine: { color: axis }, tickText: { color: text, family: FONT } },
       yAxis: { axisLine: { color: axis }, tickLine: { color: axis }, tickText: { color: text, family: FONT } },
@@ -331,15 +495,8 @@ export async function createFireChart(root, opts = {}) {
         horizontal: { line: { color: alpha(strong, 0.45) }, text: crossText },
         vertical: { line: { color: alpha(strong, 0.45) }, text: crossText },
       },
-      overlay: {
-        point: { color: accent, borderColor: alpha(accent, 0.35), activeColor: accent, activeBorderColor: alpha(accent, 0.35) },
-        line: { color: accent, size: 1.5 },
-        rect: { style: 'stroke_fill', color: alpha(accent, 0.14), borderColor: accent },
-        polygon: { style: 'stroke_fill', color: alpha(accent, 0.14), borderColor: accent },
-        circle: { style: 'stroke_fill', color: alpha(accent, 0.14), borderColor: accent },
-        arc: { color: accent },
-        text: { family: FONT, color: '#fff', borderColor: accent, backgroundColor: accent },
-      },
+      // Drawings: 1 px lines, small handles with a wider hit zone (draw-style.js)
+      overlay: DS.themeOverlay(accent, FONT, coarseTouch()),
     };
   }
   const bgColor = () => color('--fc-bg', '#161b22');
@@ -347,6 +504,13 @@ export async function createFireChart(root, opts = {}) {
   // ---------------------------------------------------------------- engine: locale, indicators, shapes
   const LOCALE = `fire-${lang}`;
   K.registerLocale(LOCALE, L.loc);
+  // The legend of every indicator we register (its createTooltipDataSource): the
+  // chart wraps it so that on a small pane the values give way (C.fitTooltip)
+  const ownTips = new Map();
+  const registerEngineIndicator = (tpl) => {
+    ownTips.set(tpl.name, typeof tpl.createTooltipDataSource === 'function' ? tpl.createTooltipDataSource : null);
+    K.registerIndicator(tpl);
+  };
   const engineIndicator = (ind) => ({
     name: ind.name,
     shortName: ind.name,
@@ -359,7 +523,7 @@ export async function createFireChart(root, opts = {}) {
   });
   // Ours that need nothing but lines are there from the start; the ones with a
   // `look` wait for the painter of the pack together with the pack's own
-  for (const ind of C.EXTRA_INDICATORS) if (!ind.look) K.registerIndicator(engineIndicator(ind));
+  for (const ind of C.EXTRA_INDICATORS) if (!ind.look) registerEngineIndicator(engineIndicator(ind));
   const ENGINE_NAMES = Object.keys(C.ENGINE_INDICATORS);
   const MAIN_INDICATORS = [...ENGINE_NAMES.filter((n) => C.ENGINE_INDICATORS[n]), ...C.EXTRA_INDICATORS.filter((x) => x.main).map((x) => x.name)];
   const SUB_INDICATORS = [...ENGINE_NAMES.filter((n) => !C.ENGINE_INDICATORS[n]), ...C.EXTRA_INDICATORS.filter((x) => !x.main).map((x) => x.name)];
@@ -418,7 +582,7 @@ export async function createFireChart(root, opts = {}) {
         pack = { inputs: mod.INDICATOR_INPUTS, fit: mod.fitInput, kind: mod.inputKind, text };
         if (gone) return pack;
         for (const ind of [...C.EXTRA_INDICATORS.filter((x) => x.look), ...mod.PACK_INDICATORS]) {
-          K.registerIndicator(mod.indicatorTemplate(ind, packEnv));
+          registerEngineIndicator(mod.indicatorTemplate(ind, packEnv));
           packDefs.set(ind.name, ind);
           const names = ind.main ? MAIN_INDICATORS : SUB_INDICATORS;
           if (!names.includes(ind.name)) names.push(ind.name);
@@ -439,10 +603,35 @@ export async function createFireChart(root, opts = {}) {
   const indLabel = (n) => moreIndicators.get(n)?.label || n;
 
   const priceText = (chart, v) => Number(v).toFixed(chart.getSymbol()?.pricePrecision ?? 2);
+  // Every polygon of every drawing and module goes through the engine's 'polygon'
+  // figure: it is registered again with the borders of boxes made crisp
+  // (DS.crispPolygon), so a 1 px rectangle is as thin as a 1 px line
+  const Poly = typeof K.getFigureClass === 'function' ? K.getFigureClass('polygon') : null;
+  if (Poly && !Poly.fcCrisp && typeof K.registerFigure === 'function') {
+    const proto = Poly.prototype;
+    try {
+      K.registerFigure({
+        name: 'polygon',
+        checkEventOn: (p, attrs, styles) => proto.checkEventOnImp(p, attrs, styles),
+        draw: (ctx, attrs, styles) => proto.drawImp(ctx, DS.crispPolygon(attrs, styles), styles),
+      });
+      const Now = K.getFigureClass('polygon');
+      if (Now) Now.fcCrisp = true;
+    } catch (e) {
+      report(e, 'crisp polygon');
+    }
+  }
   const rectOf = (a, b) => [a, { x: b.x, y: a.y }, b, { x: a.x, y: b.y }];
+  // The sides a rectangle goes on to are its settings (s.l, s.r, as of the lines below):
+  // by default it ends at its points, as it always did
   K.registerOverlay({
     name: 'rect', totalStep: 3, needDefaultPointFigure: true, needDefaultXAxisFigure: true, needDefaultYAxisFigure: true,
-    createPointFigures: ({ coordinates: c }) => (c.length > 1 ? [{ type: 'polygon', attrs: { coordinates: rectOf(c[0], c[1]) }, styles: { style: 'stroke_fill' } }] : []),
+    createPointFigures: ({ chart, coordinates: c, bounding, overlay }) => {
+      if (c.length < 2) return [];
+      const st = drawSet(chart, overlay)?.s;
+      const box = DS.rectCorners(c[0], c[1], bounding?.width ?? 0, st?.l === 1, st?.r === 1);
+      return box ? [{ type: 'polygon', attrs: { coordinates: box }, styles: { style: 'stroke_fill' } }] : [];
+    },
   });
   K.registerOverlay({
     name: 'circle', totalStep: 3, needDefaultPointFigure: true, needDefaultXAxisFigure: true, needDefaultYAxisFigure: true,
@@ -461,21 +650,73 @@ export async function createFireChart(root, opts = {}) {
       return [{ type: 'line', attrs: [{ coordinates: c }, { coordinates: [head(0.45), c[1], head(-0.45)] }] }];
     },
   });
+  // The settings of a drawing (`s`, its color) for a template; null while nothing is set
+  const drawSet = (chart, overlay) => (chart && DRAW_OF.get(chart)?.(overlay)) || null;
+  // Lines of the three line tools: one template, the sides it goes on to are its
+  // settings (s.l, s.r) — by default as the engine drew them: a segment ends at
+  // its points, a ray goes on past the second one, an extended line both ways
+  for (const [name, l0, r0] of [['segment', 0, 0], ['rayLine', 0, 1], ['straightLine', 1, 1]]) {
+    K.registerOverlay({
+      name, totalStep: 3, needDefaultPointFigure: true, needDefaultXAxisFigure: true, needDefaultYAxisFigure: true,
+      createPointFigures: ({ chart, coordinates: c, bounding, overlay }) => {
+        if (c.length < 2) return [];
+        const st = drawSet(chart, overlay)?.s;
+        const line = DS.extendLine(c[0], c[1], bounding?.width ?? 0, bounding?.height ?? 0, (st?.l ?? l0) === 1, (st?.r ?? r0) === 1);
+        return line ? [{ type: 'line', attrs: { coordinates: line } }] : [];
+      },
+    });
+  }
+  // Fibonacci levels: the list, their colors and which are shown, the sides,
+  // the labels and the fill between levels are settings of the drawing. Without
+  // settings both tools look as they always did (levels over the whole width
+  // for the retracement, from the third point to the right for the extension)
+  const fibFigures = ({ chart, overlay, bounding, ys, x0, x1, price, defaults }) => {
+    const set = drawSet(chart, overlay);
+    const st = set?.s;
+    const base = set?.color || null;
+    const shown = DS.levelsOf(st, defaults).filter((x) => x.on).sort((a, b) => a.v - b.v);
+    const lines = [];
+    const texts = [];
+    const fills = [];
+    shown.forEach((lv, i) => {
+      const y = ys(lv.v);
+      if (!Number.isFinite(y)) return;
+      const col = lv.color || base;
+      lines.push({ type: 'line', attrs: { coordinates: [{ x: x0, y }, { x: x1, y }] }, ...(col ? { styles: { color: col } } : {}) });
+      if (st?.lb !== 0) texts.push({ type: 'text', isCheckEvent: false, attrs: { x: x0, y, text: `${priceText(chart, price(lv.v))} (${(lv.v * 100).toFixed(1)}%)`, baseline: 'bottom' }, ...(col ? { styles: { color: col, backgroundColor: 'transparent', borderSize: 0 } } : {}) });
+      const next = shown[i + 1];
+      if (st?.bg === 1 && next) {
+        const y2 = ys(next.v);
+        if (Number.isFinite(y2)) fills.push({ type: 'polygon', attrs: { coordinates: [{ x: x0, y }, { x: x1, y }, { x: x1, y: y2 }, { x: x0, y: y2 }] }, styles: { style: 'fill', color: DS.rgbaOf(lv.color || st.f || base || '#2f81f7', (st.a ?? 12) / 100) } });
+      }
+    });
+    return [...fills, ...lines, ...texts];
+  };
+  K.registerOverlay({
+    name: 'fibonacciLine', totalStep: 3, needDefaultPointFigure: true, needDefaultXAxisFigure: true, needDefaultYAxisFigure: true,
+    createPointFigures: ({ chart, coordinates: c, overlay, bounding }) => {
+      const p = overlay.points;
+      if (c.length < 2 || !Number.isFinite(p[0]?.value) || !Number.isFinite(p[1]?.value)) return [];
+      const st = drawSet(chart, overlay)?.s;
+      const x0 = (st?.l ?? 1) === 1 ? 0 : Math.min(c[0].x, c[1].x);
+      const x1 = (st?.r ?? 1) === 1 ? bounding.width : Math.max(c[0].x, c[1].x);
+      // Level 1 is at the first point, level 0 at the second, as the engine counts them
+      const dy = c[0].y - c[1].y;
+      const dv = p[0].value - p[1].value;
+      return fibFigures({ chart, overlay, bounding, x0, x1, ys: (k) => c[1].y + dy * k, price: (k) => p[1].value + dv * k, defaults: DS.FIB_LEVELS });
+    },
+  });
   K.registerOverlay({
     name: 'fibExt', totalStep: 4, needDefaultPointFigure: true, needDefaultXAxisFigure: true, needDefaultYAxisFigure: true,
     createPointFigures: ({ chart, coordinates: c, overlay, bounding }) => {
       const p = overlay.points;
       if (c.length < 3) return c.length > 1 ? [{ type: 'line', attrs: { coordinates: c } }] : [];
+      const st = drawSet(chart, overlay)?.s;
       const dy = c[1].y - c[0].y;
       const dv = p[1].value - p[0].value;
-      const lines = [];
-      const texts = [];
-      for (const k of [0, 0.618, 1, 1.272, 1.618, 2, 2.618]) {
-        const y = c[2].y + dy * k;
-        lines.push({ coordinates: [{ x: c[2].x, y }, { x: bounding.width, y }] });
-        texts.push({ x: c[2].x, y, text: `${priceText(chart, p[2].value + dv * k)} (${(k * 100).toFixed(1)}%)`, baseline: 'bottom' });
-      }
-      return [{ type: 'line', attrs: [{ coordinates: [c[0], c[1], c[2]] }], styles: { style: 'dashed' } }, { type: 'line', attrs: lines }, { type: 'text', isCheckEvent: false, attrs: texts }];
+      const x0 = st?.l === 1 ? 0 : c[2].x;
+      const x1 = (st?.r ?? 1) === 1 ? bounding.width : Math.max(c[2].x, c[1].x);
+      return [{ type: 'line', attrs: [{ coordinates: [c[0], c[1], c[2]] }], styles: { style: 'dashed' } }, ...fibFigures({ chart, overlay, bounding, x0, x1, ys: (k) => c[2].y + dy * k, price: (k) => p[2].value + dv * k, defaults: DS.FIB_EXT_LEVELS })];
     },
   });
   K.registerOverlay({
@@ -494,9 +735,16 @@ export async function createFireChart(root, opts = {}) {
       ];
     },
   });
+  // A text: its size, bold, italic, a frame and a background are settings of the drawing (s.ts, bo, it, fr, f)
   K.registerOverlay({
     name: 'note', totalStep: 2, needDefaultPointFigure: true, needDefaultXAxisFigure: false, needDefaultYAxisFigure: false,
-    createPointFigures: ({ coordinates: c, overlay }) => (c.length ? [{ type: 'text', attrs: { x: c[0].x + 8, y: c[0].y, text: String(overlay.extendData || ''), baseline: 'middle' } }] : []),
+    createPointFigures: ({ chart, coordinates: c, overlay }) => {
+      if (!c.length) return [];
+      const set = drawSet(chart, overlay);
+      const fig = { type: 'text', attrs: { x: c[0].x + 8, y: c[0].y, text: String(overlay.extendData || ''), baseline: 'middle' } };
+      if (set?.s) fig.styles = DS.textBoxStyles(set.s, set.color);
+      return [fig];
+    },
   });
 
   const P = {
@@ -527,38 +775,76 @@ export async function createFireChart(root, opts = {}) {
     magnet: svg('<path d="M5 4v6a5 5 0 0010 0V4h-3v6a2 2 0 01-4 0V4z"/>'),
     keep: svg('<path d="M4 16l3-1 8-8-2-2-8 8z"/><path d="M12 6l2 2"/><path d="M3 4h4M5 2v4"/>'),
     lock: svg('<rect x="5" y="9" width="10" height="7" rx="1.5"/><path d="M7 9V7a3 3 0 016 0v2"/>'),
-    hide: svg('<path d="M2.500 10s3-5 7.500-5 7.500 5 7.500 5-3 5-7.500 5-7.500-5-7.500-5z"/><circle cx="10" cy="10" r="2"/><path d="M4 16L16 4"/>'),
+    // A closed eye, as wide as its neighbours (lock, magnet, trash): the crossed open eye
+    // was 15 px wide and its slash ran through the pupil
+    hide: svg('<path d="M4 7.500c1.500 2.300 3.500 3.500 6 3.500s4.500-1.200 6-3.500"/><path d="M10 11v2.500M6.800 10.300l-1.200 2.100M13.200 10.300l1.200 2.100"/>'),
     trash: svg('<path d="M4 6h12M8 6V4h4v2M6 6l.7 10h6.600L14 6"/>'),
     info: svg('<circle cx="10" cy="10" r="7"/><path d="M10 9.500v4"/>', dot(10, 6.700)),
     star: svg('<path d="M10 3.200l2.100 4.300 4.700.700-3.400 3.300.800 4.700L10 14l-4.200 2.200.800-4.700-3.400-3.300 4.700-.700z"/>'),
-    undo: svg('<path d="M7 5L3 9l4 4"/><path d="M3 9h8a5 5 0 010 10H9" transform="translate(0 -3)"/>'),
-    redo: svg('<path d="M13 5l4 4-4 4"/><path d="M17 9H9a5 5 0 000 10h2" transform="translate(0 -3)"/>'),
+    // The arrowhead starts where the curve does (until 03.12.2026 the curve was moved up by a transform and
+    // the head hung 3 px below it — a reader saw "broken arrows"); everything inside 3…17 of the box
+    undo: svg('<path d="M7.500 3.500L4 7l3.500 3.500"/><path d="M4 7h8a4.500 4.500 0 010 9H8"/>'),
+    redo: svg('<path d="M12.500 3.500L16 7l-3.500 3.500"/><path d="M16 7H8a4.500 4.500 0 000 9h4"/>'),
     plus: svg('<path d="M10 4v12M4 10h12"/>'),
     search: svg('<circle cx="9" cy="9" r="5"/><path d="M13 13l4 4"/>'),
     ind: svg('<path d="M3 15l4-6 3 3 3-7 4 6"/><path d="M3 18h14"/>'),
     full: svg('<path d="M4 8V4h4M16 8V4h-4M4 12v4h4M16 12v4h-4"/>'),
+    // "Fill the browser window": a window of the browser with its tab strip, the corners going out
+    window: svg('<rect x="2.500" y="3.500" width="15" height="13" rx="1.500"/><path d="M2.500 7h15M6 10.500V9h1.500M14 13.500V15h-1.500"/>'),
+    // "Hide drawings and indicators": two eyes, crossed out
+    hideAll: svg('<path d="M1.500 12s2.500-4 6.500-4 6.500 4 6.500 4-2.500 4-6.500 4-6.500-4-6.500-4z"/><path d="M6.500 5C7.500 4.300 8.700 4 10 4c4 0 7 4 7 4s-.600 1-1.800 2.100"/><path d="M3 17.500L17 3"/>'),
+    expand: svg('<path d="M12 3h5v5M8 17H3v-5M17 3l-5.500 5.500M3 17l5.500-5.500"/>'),
+    shrink: svg('<path d="M16 8.500h-4.500V4M4 11.500h4.500V16M11.500 8.500L17 3M8.500 11.500L3 17"/>'),
+    popout: svg('<path d="M11 3h6v6M17 3l-7 7"/><path d="M15 12v3.500a1.500 1.500 0 01-1.500 1.500h-9A1.500 1.500 0 013 15.500v-9A1.500 1.500 0 014.500 5H8"/>'),
     l1: svg('<rect x="3" y="4" width="14" height="12" rx="1.500"/>'),
     l2h: svg('<rect x="3" y="4" width="14" height="12" rx="1.500"/><path d="M10 4v12"/>'),
     l2v: svg('<rect x="3" y="4" width="14" height="12" rx="1.500"/><path d="M3 10h14"/>'),
     l4: svg('<rect x="3" y="4" width="14" height="12" rx="1.500"/><path d="M10 4v12M3 10h14"/>'),
     candle: svg('<path d="M6 3v14M14 3v14"/><rect x="4" y="6" width="4" height="7" fill="currentColor"/><rect x="12" y="8" width="4" height="5"/>'),
     page: svg('<path d="M11 4H5.500A1.500 1.500 0 004 5.500v9A1.500 1.500 0 005.500 16h9a1.500 1.500 0 001.500-1.500V9"/><path d="M12 3h5v5M17 3l-7 7"/>'),
+    dots: svg('', `${dot(5, 10)}${dot(10, 10)}${dot(15, 10)}`),
+    grip: svg('', `${dot(7.5, 5)}${dot(12.5, 5)}${dot(7.5, 10)}${dot(12.5, 10)}${dot(7.5, 15)}${dot(12.5, 15)}`),
+    copy: svg('<rect x="7" y="7" width="9" height="9" rx="1.500"/><path d="M13 7V5.500A1.500 1.500 0 0011.500 4h-6A1.500 1.500 0 004 5.500v6A1.500 1.500 0 005.500 13H7"/>'),
+    tree: svg('<path d="M4 5h3M4 10h3M4 15h3M9 5h7M9 10h7M9 15h7"/>'),
+    eye: svg('<path d="M4 10s2.400-4 6-4 6 4 6 4-2.400 4-6 4-6-4-6-4z"/><circle cx="10" cy="10" r="1.750"/>'),
+    front: svg('<rect x="8" y="8" width="8" height="8" rx="1" fill="currentColor" fill-opacity=".35"/><path d="M4 12V5a1 1 0 011-1h7"/>'),
+    back: svg('<rect x="4" y="4" width="8" height="8" rx="1" fill="currentColor" fill-opacity=".35"/><path d="M8 16h7a1 1 0 001-1V8"/>'),
+    text: svg('<path d="M5 5h10M10 5v10M8 15h4"/>'),
+    style: svg('<path d="M3 6h14M3 10h14M3 14h14"/><circle cx="7" cy="6" r="1.600"/><circle cx="13" cy="10" r="1.600"/><circle cx="9" cy="14" r="1.600"/>'),
     gear: svg('<circle cx="10" cy="10" r="2.500"/><path d="M10 2.500v2.500M10 15v2.500M2.500 10H5M15 10h2.500M4.700 4.700l1.800 1.800M13.500 13.500l1.800 1.800M4.700 15.300l1.800-1.800M13.500 6.500l1.800-1.800"/>'),
   };
-  // Left toolbar: group → tools as [engine overlay name, title, icon]
+  // Settings a tool has besides its color, points, visibility, layer and lock
+  // (docs/FEATURES.md, "Settings of a drawing"): a module names them in
+  // ctx.tools.add(…, { settings }); the core's own tools — here
+  const S_LINE = ['line', 'extend', 'text'];
+  const S_SHAPE = ['line', 'fill', 'text'];
+  const S_FIB = ['line', 'levels', 'extend', 'fill'];
+  // Left toolbar: groups in their order (title, icon of an empty group button), tools as
+  // [engine overlay name, title, icon, { sub, settings, levels, load, anchor }]. Groups
+  // without tools are not shown; a module adds tools to them (ctx.tools.add) or declares
+  // tools of a pack loaded on demand (draw-packs.js, ctx.tools.declare)
   const TOOL_GROUPS = [
-    { key: 'lines', tools: [
-      ['segment', 'Trend line', P.segment], ['rayLine', 'Ray', P.rayLine], ['straightLine', 'Extended line', P.straightLine], ['arrow', 'Arrow', P.arrow],
-      ['horizontalStraightLine', 'Horizontal line', P.hline], ['horizontalRayLine', 'Horizontal ray', P.hray], ['horizontalSegment', 'Horizontal segment', P.hseg],
-      ['verticalStraightLine', 'Vertical line', P.vline], ['verticalRayLine', 'Vertical ray', P.vray], ['verticalSegment', 'Vertical segment', P.vseg],
-      ['priceLine', 'Price line', P.priceLine],
+    { key: 'lines', title: 'Lines', tools: [
+      ['segment', 'Trend line', P.segment, { settings: S_LINE }], ['rayLine', 'Ray', P.rayLine, { settings: S_LINE }], ['straightLine', 'Extended line', P.straightLine, { settings: S_LINE }], ['arrow', 'Arrow', P.arrow, { settings: ['line', 'text'] }],
+      ['horizontalStraightLine', 'Horizontal line', P.hline, { settings: ['line', 'text'] }], ['horizontalRayLine', 'Horizontal ray', P.hray, { settings: ['line', 'text'] }], ['horizontalSegment', 'Horizontal segment', P.hseg, { settings: ['line', 'text'] }],
+      ['verticalStraightLine', 'Vertical line', P.vline, { settings: ['line', 'text'] }], ['verticalRayLine', 'Vertical ray', P.vray, { settings: ['line', 'text'] }], ['verticalSegment', 'Vertical segment', P.vseg, { settings: ['line', 'text'] }],
+      ['priceLine', 'Price line', P.priceLine, { settings: ['line'] }],
     ] },
-    { key: 'channels', tools: [['parallelStraightLine', 'Parallel channel', P.channel], ['priceChannelLine', 'Price channel', P.priceChannel]] },
-    { key: 'fib', tools: [['fibonacciLine', 'Fibonacci retracement', P.fib], ['fibExt', 'Fibonacci extension', P.fibExt]] },
-    { key: 'shapes', tools: [['rect', 'Rectangle', P.rect], ['circle', 'Circle', P.circle], ['triangle', 'Triangle', P.triangle], ['brush', 'Brush', P.brush]] },
-    { key: 'text', tools: [['note', 'Text', P.note], ['simpleAnnotation', 'Label', P.annotation], ['simpleTag', 'Price label', P.tag]] },
-    { key: 'measure', tools: [['measure', 'Measure', P.measure]] },
+    { key: 'channels', title: 'Channels', tools: [['parallelStraightLine', 'Parallel channel', P.channel, { settings: ['line', 'text'] }], ['priceChannelLine', 'Price channel', P.priceChannel, { settings: ['line', 'text'] }]] },
+    { key: 'pitchforks', title: 'Pitchforks', tools: [] },
+    { key: 'fib', title: 'Fibonacci', tools: [['fibonacciLine', 'Fibonacci retracement', P.fib, { settings: S_FIB, levels: DS.FIB_LEVELS }], ['fibExt', 'Fibonacci extension', P.fibExt, { settings: S_FIB, levels: DS.FIB_EXT_LEVELS }]] },
+    { key: 'gann', title: 'Gann', tools: [] },
+    { key: 'patterns', title: 'Patterns', tools: [] },
+    { key: 'shapes', title: 'Shapes', tools: [['rect', 'Rectangle', P.rect, { settings: ['line', 'fill', 'extend', 'text'] }], ['circle', 'Circle', P.circle, { settings: S_SHAPE }], ['triangle', 'Triangle', P.triangle, { settings: S_SHAPE }], ['brush', 'Brush', P.brush, { settings: ['line'] }]] },
+    { key: 'text', title: 'Annotations', tools: [['note', 'Text', P.note, { settings: ['font'] }], ['simpleAnnotation', 'Label', P.annotation, { settings: [] }], ['simpleTag', 'Price label', P.tag, { settings: ['line'] }]] },
+    { key: 'measure', title: 'Forecast and measurement', tools: [['measure', 'Measure', P.measure, { settings: ['line', 'fill'] }]] },
   ];
+  const GROUP_TITLES = { lines: T('Lines'), channels: T('Channels'), pitchforks: T('Pitchforks'), fib: T('Fibonacci'), gann: T('Gann'), patterns: T('Patterns'), shapes: T('Shapes'), text: T('Annotations'), measure: T('Forecast and measurement') };
+  const toolOf = (name) => {
+    for (const g of TOOL_GROUPS) for (const t of g.tools) if (t[0] === name) return t;
+    return null;
+  };
+  const toolMeta = (name) => toolOf(name)?.[3] || {};
   const TEXT_TOOLS = new Set(['note', 'simpleAnnotation', 'simpleTag']);
   // Tool name → extra buttons on the bar of a selected drawing (ctx.tools.add(…, { actions }))
   const toolActions = new Map();
@@ -609,40 +895,76 @@ export async function createFireChart(root, opts = {}) {
   const closePop = () => {
     const p = pop;
     pop = null;
+    p?._fit?.disconnect();
     p?.remove();
     p?._onClose?.();
   };
-  function openPop(anchor, cls, fill, onClose) {
-    const same = pop && pop._anchor === anchor;
-    closePop();
-    if (same) return null;
-    pop = el('div', `fc-pop ${cls || ''}`);
-    pop._anchor = anchor;
-    pop._onClose = onClose;
-    fill(pop);
-    const host = popHost();
-    host.appendChild(pop);
+  // Size and place of an open popup. Called on opening and again whenever its height changes: a
+  // module may fill its popup after opening it (the alerts window gets its list from the server),
+  // and a popup measured empty would grow past the bottom of the window (docs/FEATURES.md, "Interface")
+  function fitPop(p, host) {
+    // Measured without our own cap: the content may have grown or shrunk since the last fit
+    p.style.maxHeight = '';
+    p.style.overflowY = '';
+    // Never taller than its room: a longer popup scrolls inside.
+    // In the layer above the page the room is the window; inside the terminal — the part of the
+    // terminal that is on screen (the terminal cuts off what goes past its edges)
+    const winH = Number(globalThis.innerHeight) || document.documentElement?.clientHeight || Infinity;
+    const box = host === root ? root.getBoundingClientRect() : null;
+    const cap = EM.popCap(p.offsetHeight || 0, box ? EM.popRoom({ rTop: box.top, rHeight: box.height, winH }) : winH);
+    if (cap) {
+      p.style.maxHeight = `${cap}px`;
+      p.style.overflowY = 'auto';
+    }
+    // A popup cut by its own height in the styles (a long "More" menu) scrolls too, not hides its last rows
+    else if ((p.scrollHeight || 0) > (p.clientHeight || 0) + 1) p.style.overflowY = 'auto';
     // A top bar button that sits in the "More" menu has no place of its own: its popup opens under "More"
-    const a = (topFit.includes(anchor) ? moreBtn : anchor).getBoundingClientRect();
-    const side = cls?.includes('fc-pop-side');
-    popScroll = null;
+    const a = (topFit.includes(p._anchor) ? moreBtn : p._anchor).getBoundingClientRect();
+    const side = p.classList.contains('fc-pop-side');
     if (host !== root) {
       // The layer above the page: window coordinates and the whole window to fit in
       const view = document.documentElement;
-      const at = EM.popPlace(a, { width: pop.offsetWidth || 0, height: pop.offsetHeight || 0 }, { width: view.clientWidth || globalThis.innerWidth || 0, height: view.clientHeight || globalThis.innerHeight || 0 }, { side });
-      pop.style.left = `${at.left}px`;
-      pop.style.top = `${at.top}px`;
-      popScroll = { x: globalThis.scrollX || 0, y: globalThis.scrollY || 0 };
-      return pop;
+      const at = EM.popPlace(a, { width: p.offsetWidth || 0, height: p.offsetHeight || 0 }, { width: view.clientWidth || globalThis.innerWidth || 0, height: view.clientHeight || globalThis.innerHeight || 0 }, { side });
+      p.style.left = `${at.left}px`;
+      p.style.top = `${at.top}px`;
+      return;
     }
     const r = root.getBoundingClientRect();
     let left = side ? a.right - r.left + 6 : a.left - r.left;
     let top = side ? a.top - r.top : a.bottom - r.top + 6;
-    left = Math.max(6, Math.min(left, r.width - pop.offsetWidth - 6));
-    top = Math.max(6, Math.min(top, r.height - pop.offsetHeight - 6));
-    pop.style.left = `${left}px`;
-    pop.style.top = `${top}px`;
-    return pop;
+    left = Math.max(6, Math.min(left, r.width - p.offsetWidth - 6));
+    // Within the part of the terminal that is on screen: a terminal taller than the window (a phone, a
+    // page scrolled half way) would put the end of a long menu — "Delete" of a drawing — below the
+    // screen; a menu that does not fit under its anchor opens above it; never above the terminal (EM.popTop)
+    const h = cap || p.offsetHeight || 0;
+    top = EM.popTop({ top, side, aTop: a.top, rTop: r.top, rHeight: r.height, h, winH });
+    p.style.left = `${left}px`;
+    p.style.top = `${top}px`;
+  }
+  function openPop(anchor, cls, fill, onClose) {
+    const same = pop && pop._anchor === anchor;
+    closePop();
+    if (same) return null;
+    const p = el('div', `fc-pop ${cls || ''}`);
+    pop = p;
+    p._anchor = anchor;
+    p._onClose = onClose;
+    fill(p);
+    const host = popHost();
+    host.appendChild(p);
+    fitPop(p, host);
+    popScroll = host !== root ? { x: globalThis.scrollX || 0, y: globalThis.scrollY || 0 } : null;
+    // Filled or changed later — fitted again (EM.refitNeeded: only a real change of height)
+    if (typeof ResizeObserver === 'function') {
+      let seen = p.offsetHeight || 0;
+      p._fit = new ResizeObserver(() => {
+        if (pop !== p || !EM.refitNeeded(seen, p.offsetHeight || 0)) return;
+        fitPop(p, host);
+        seen = p.offsetHeight || 0;
+      });
+      p._fit.observe(p);
+    }
+    return p;
   }
   // A window in the middle of the terminal (settings and editors of feature modules)
   function openDialog(cls, fill, onClose) {
@@ -655,6 +977,401 @@ export async function createFireChart(root, opts = {}) {
     popHost().appendChild(pop);
     return pop;
   }
+  // ui.openWindow: a window that stays open beside the chart — docs/FEATURES.md, "Interface"
+  const wins = new Map();
+  const WIN_PHONE = 640;
+  const freeWindows = () => (Number(globalThis.innerWidth) || 0) > WIN_PHONE && popHost() === root;
+  function closeWindow(key) {
+    const w = wins.get(key);
+    if (!w) return;
+    wins.delete(key);
+    w._ro?.disconnect?.();
+    if (w._max) maxWin(key, w, false);
+    w.remove();
+    if (w._out) {
+      const out = w._out;
+      w._out = null;
+      try {
+        out.close();
+      } catch {
+        // the separate window is gone already
+      }
+    }
+    if (w._docked && wdock) {
+      wdock.hidden = true;
+      root.classList.remove('fc-docked');
+    }
+    w._onClose?.();
+  }
+  // A window pinned to the right of the charts (openWindow with `dock`): it stands in a column of
+  // the terminal's body, the charts give it their room (the grid's observer resizes them). One at a
+  // time; the place is state.opts.dock = [key, share of the terminal's width] (C.normDock). A terminal
+  // narrower than DOCK_ROOM px shows the pinned window floating, and pinned again once it is wider
+  const DOCK_ROOM = 760;
+  let wdock = null;
+  const canDock = () => freeWindows() && (root.getBoundingClientRect().width || 0) >= DOCK_ROOM;
+  const PIN_ICON = svg('<path d="M3 4h14v12H3zM12 4v12"/>');
+  function dockColumn() {
+    if (wdock) return wdock;
+    wdock = el('div', 'fc-wdock');
+    wdock.hidden = true;
+    // The left edge changes the width: the share is kept once the user lets go
+    const edge = el('div', 'fc-wdock-edge');
+    edge.title = T('Drag to change the width');
+    edge.addEventListener('pointerdown', (e) => {
+      if (e.button) return;
+      e.preventDefault();
+      const r = root.getBoundingClientRect();
+      const from = e.clientX;
+      const start = wdock.getBoundingClientRect().width;
+      let share = state.opts.dock?.[1] ?? C.DOCK_SHARE.start;
+      const move = (m) => {
+        share = Math.min(C.DOCK_SHARE.max, Math.max(C.DOCK_SHARE.min, (start + from - m.clientX) / (r.width || 1)));
+        wdock.style.width = `${Math.round(share * 1000) / 10}%`;
+      };
+      const up = () => {
+        document.removeEventListener('pointermove', move);
+        document.removeEventListener('pointerup', up);
+        document.removeEventListener('pointercancel', up);
+        const key = state.opts.dock?.[0];
+        if (!key) return;
+        state.opts.dock = C.normDock([key, share]);
+        save();
+      };
+      document.addEventListener('pointermove', move);
+      document.addEventListener('pointerup', up);
+      document.addEventListener('pointercancel', up);
+    });
+    wdock.appendChild(edge);
+    // Before the side panels of modules (the watchlist), after the charts
+    body.insertBefore(wdock, [...body.children].find((c) => c.classList.contains('fc-side')) || null);
+    return wdock;
+  }
+  // keep: write the choice into the state (a press on the pin), or only show it (opening, the terminal resized)
+  function setDocked(key, w, yes, keep = true) {
+    if (yes) {
+      for (const [k, o] of wins) if (o !== w && o._docked) setDocked(k, o, false, false);
+      const col = dockColumn();
+      const share = state.opts.dock?.[0] === key ? state.opts.dock[1] : C.DOCK_SHARE.start;
+      col.style.width = `${Math.round(share * 1000) / 10}%`;
+      col.appendChild(w);
+      col.hidden = false;
+      Object.assign(w.style, { left: '', top: '', width: '', height: '', transform: '', maxWidth: '', maxHeight: '' });
+      w._put = null;
+      w._docked = true;
+      w.classList.add('fc-win-docked');
+      root.classList.add('fc-docked');
+      if (keep) state.opts.dock = [key, share];
+    } else {
+      w._docked = false;
+      w.classList.remove('fc-win-docked');
+      root.classList.remove('fc-docked');
+      popHost().appendChild(w);
+      if (wdock) wdock.hidden = true;
+      placeWin(key, w);
+      if (keep && state.opts.dock?.[0] === key) delete state.opts.dock;
+    }
+    if (keep) save();
+    if (w._pin) {
+      const t = yes ? T('Unpin') : T('Pin to the right');
+      w._pin.title = t;
+      w._pin.setAttribute('aria-label', t);
+      w._pin.setAttribute('aria-pressed', String(Boolean(yes)));
+      w._pin.classList.toggle('on', Boolean(yes));
+    }
+  }
+  // [left, top, width, height] within the part of the terminal on screen
+  const fitWin = (b, r) => {
+    const winH = Number(globalThis.innerHeight) || r.height;
+    let top = Math.max(0, -r.top);
+    let bottom = Math.min(r.height, winH - r.top);
+    if (!(bottom - top >= 200)) {
+      top = 0;
+      bottom = r.height;
+    }
+    const width = Math.max(240, Math.min(b.width, r.width - 8));
+    const height = Math.max(140, Math.min(b.height, bottom - top - 8));
+    return [Math.round(Math.max(0, Math.min(b.left, r.width - width))), Math.round(Math.max(top, Math.min(b.top, bottom - height))), Math.round(width), Math.round(height)];
+  };
+  const putWin = (w, [left, top, width, height]) => {
+    w._put = [width, height];
+    Object.assign(w.style, { left: `${left}px`, top: `${top}px`, width: `${width}px`, height: `${height}px`, transform: 'none', maxWidth: 'none', maxHeight: 'none' });
+  };
+  // Where a window stands now, in pixels of the terminal
+  const winBox = (w, r = root.getBoundingClientRect()) => {
+    const b = w.getBoundingClientRect();
+    return { left: b.left - r.left, top: b.top - r.top, width: b.width, height: b.height };
+  };
+  function keepWin(key, w) {
+    const r = root.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const b = winBox(w, r);
+    const g = C.normWin([b.left / r.width, b.top / r.height, b.width / r.width, b.height / r.height]);
+    if (!g || JSON.stringify(state.opts.wins?.[key]) === JSON.stringify(g)) return;
+    state.opts.wins = { ...(state.opts.wins || {}), [key]: g };
+    const names = Object.keys(state.opts.wins);
+    if (names.length > C.LIMITS.wins) delete state.opts.wins[names[0]];
+    save();
+  }
+  function placeWin(key, w) {
+    const r = root.getBoundingClientRect();
+    const g = state.opts.wins?.[key];
+    let b;
+    if (g) b = { left: g[0] * r.width, top: g[1] * r.height, width: g[2] * r.width, height: g[3] * r.height };
+    // The first time: where the module's styles put it
+    else b = winBox(w, r);
+    putWin(w, fitWin(b, r));
+  }
+  // "Expand" (openWindow with `expand`): the window over the whole terminal and the terminal over the whole
+  // browser window (setWinFull); the second press — the place and the size it had, the terminal as it was
+  function maxWin(key, w, yes) {
+    if (Boolean(w._max) === Boolean(yes)) return;
+    if (yes) {
+      w._max = { winfull: root.classList.contains('fc-winfull'), docked: Boolean(w._docked) };
+      if (w._docked) setDocked(key, w, false, false);
+      setWinFull(true);
+    } else {
+      const was = w._max;
+      w._max = null;
+      if (!was.winfull) setWinFull(false);
+      if (was.docked && canDock() && wins.get(key) === w) setDocked(key, w, true, false);
+    }
+    w.classList.toggle('fc-win-max', Boolean(yes));
+    if (w._exp) {
+      const t = yes ? T('Restore the size') : T('Expand');
+      w._exp.innerHTML = yes ? P.shrink : P.expand;
+      w._exp.title = t;
+      w._exp.setAttribute('aria-label', t);
+      w._exp.setAttribute('aria-pressed', String(Boolean(yes)));
+      w._exp.classList.toggle('on', Boolean(yes));
+    }
+    if (w._pin) w._pin.hidden = Boolean(yes) || !canDock();
+  }
+  // "Open in a separate window" (openWindow with `popout`): the same window — the same elements, their
+  // handlers and the module behind them — moves into a small window of the browser (another monitor),
+  // so whatever it does (saves, applies a script to the chart) is done here as before. The page's styles
+  // and the theme go with it. Closing that window closes this one; "Back to the terminal" brings it back
+  const popoutOk = () => !EMB && freeWindows() && typeof globalThis.open === 'function' && !globalThis.matchMedia?.('(pointer: coarse)')?.matches;
+  const OUT_ATTRS = ['class', 'data-theme', 'style', 'lang', 'dir'];
+  function outLook(w) {
+    const d = w._out?.document;
+    if (!d) return;
+    for (const a of OUT_ATTRS) {
+      const v = document.documentElement.getAttribute(a);
+      if (v === null) d.documentElement.removeAttribute(a);
+      else d.documentElement.setAttribute(a, v);
+    }
+    d.documentElement.classList.remove('fc-winfull-page');
+    d.body.className = document.body.className;
+    const app = w.parentNode;
+    if (app) {
+      app.className = `${root.className} fc-popout`.replace(/\bfc-(winfull|full|docked)\b/g, '');
+      app.style.cssText = root.style.cssText;
+    }
+  }
+  function popOut(key, w, yes) {
+    if (!yes) {
+      const out = w._out;
+      w._out = null;
+      if (!out) return;
+      popHost().appendChild(w);
+      try {
+        out.close();
+      } catch {
+        // closed by the user already
+      }
+      w.classList.add('fc-win-free');
+      if (typeof ResizeObserver === 'function' && w._ro) w._ro.observe(w);
+      placeWin(key, w);
+      outButton(w);
+      return;
+    }
+    const size = winBox(w);
+    const out = globalThis.open('', `fc-${key}`, `popup,width=${Math.round(Math.max(480, size.width))},height=${Math.round(Math.max(360, size.height))}`);
+    const d = out?.document;
+    if (!d) return void report(new Error('the browser did not open a window'), 'separate window');
+    if (w._max) maxWin(key, w, false);
+    if (w._docked) setDocked(key, w, false, false);
+    d.open();
+    d.write('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title></title></head><body style="margin:0"></body></html>');
+    d.close();
+    d.title = w.getAttribute('aria-label') || T('Window');
+    // The page's styles, copied as text: nothing to load, the window is styled at once. A sheet of another
+    // site the page may not read (fonts) goes by its address
+    for (const n of document.querySelectorAll('link[rel="stylesheet"], style')) {
+      let text = null;
+      try {
+        text = n.tagName === 'LINK' ? [...(n.sheet?.cssRules || [])].map((r) => r.cssText).join('\n') : n.textContent;
+      } catch {
+        text = null;
+      }
+      if (text === null && n.tagName === 'LINK') {
+        const l = d.createElement('link');
+        l.rel = 'stylesheet';
+        l.href = n.href;
+        d.head.appendChild(l);
+        continue;
+      }
+      const st = d.createElement('style');
+      if (n.media) st.media = n.media;
+      st.textContent = text || '';
+      d.head.appendChild(st);
+    }
+    const app = d.createElement('div');
+    d.body.appendChild(app);
+    w._ro?.unobserve?.(w);
+    w.classList.remove('fc-win-free');
+    Object.assign(w.style, { left: '', top: '', width: '', height: '', transform: '', maxWidth: '', maxHeight: '' });
+    w._put = null;
+    app.appendChild(d.adoptNode(w));
+    w._out = out;
+    outLook(w);
+    outButton(w);
+    // The user closed that window: so is this one (the module keeps what it had — a draft of a script)
+    out.addEventListener('pagehide', () => {
+      if (w._out === out && wins.get(key) === w) closeWindow(key);
+    });
+    try {
+      out.focus();
+    } catch {
+      // the browser keeps the focus where it is
+    }
+  }
+  function outButton(w) {
+    if (!w._pop) return;
+    const t = w._out ? T('Back to the terminal') : T('Open in a separate window');
+    w._pop.title = t;
+    w._pop.setAttribute('aria-label', t);
+    w._pop.classList.toggle('on', Boolean(w._out));
+    if (w._exp) w._exp.hidden = Boolean(w._out);
+    if (w._pin) w._pin.hidden = Boolean(w._out) || !canDock();
+    if (w._size) w._size.hidden = Boolean(w._out);
+  }
+  // The page closes or the theme changes: the separate windows follow
+  const onPageHide = () => {
+    for (const [k, w] of [...wins]) if (w._out) closeWindow(k);
+  };
+  globalThis.addEventListener?.('pagehide', onPageHide);
+  on('theme', () => wins.forEach((w) => w._out && outLook(w)));
+  on('destroy', () => globalThis.removeEventListener?.('pagehide', onPageHide));
+  function openWindow(key, cls, fill, { onClose, handle, dock: dockable = false, expand = false, popout = false } = {}) {
+    if (!/^[a-z][a-z0-9-]{0,23}$/.test(String(key || ''))) throw new Error(`fire-charts: a window needs a key, got "${key}"`);
+    closeWindow(key);
+    closePop();
+    const w = el('div', `fc-pop fc-dialog fc-win ${cls || ''}`);
+    w._onClose = onClose;
+    w.close = () => closeWindow(key);
+    fill(w);
+    popHost().appendChild(w);
+    wins.set(key, w);
+    // Esc inside the window closes it (outside — the chart's own Esc: a popup, a drawing tool)
+    w.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.stopPropagation();
+      closeWindow(key);
+    });
+    if (!freeWindows()) return w;
+    w.classList.add('fc-win-free');
+    placeWin(key, w);
+    // Moved by its header (not by the buttons and fields in it)
+    const grip = (handle && w.querySelector(handle)) || w.firstElementChild || w;
+    grip.classList?.add('fc-win-grip');
+    grip.addEventListener('pointerdown', (e) => {
+      if (w._docked || w._max || w._out || e.button || e.target.closest?.('button, input, select, textarea, a, label')) return;
+      e.preventDefault();
+      const r = root.getBoundingClientRect();
+      const at = winBox(w, r);
+      const from = { x: e.clientX, y: e.clientY };
+      const move = (m) => putWin(w, fitWin({ ...at, left: at.left + m.clientX - from.x, top: at.top + m.clientY - from.y }, r));
+      const up = () => {
+        document.removeEventListener('pointermove', move);
+        document.removeEventListener('pointerup', up);
+        document.removeEventListener('pointercancel', up);
+        keepWin(key, w);
+      };
+      document.addEventListener('pointermove', move);
+      document.addEventListener('pointerup', up);
+      document.addEventListener('pointercancel', up);
+    });
+    // Resized by its corner (CSS resize): the size is kept once the user lets go
+    if (typeof ResizeObserver === 'function') {
+      let timer = 0;
+      w._ro = new ResizeObserver(() => {
+        if (w._docked || w._max || w._out) return;
+        const b = w.getBoundingClientRect();
+        if (w._put && Math.abs(b.width - w._put[0]) < 1 && Math.abs(b.height - w._put[1]) < 1) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => wins.get(key) === w && keepWin(key, w), 400);
+      });
+      w._ro.observe(w);
+    }
+    // "Pin to the right": a button in the header, before its last button (the cross)
+    if (dockable) {
+      const pin = btn('fc-ib fc-win-pin', PIN_ICON, T('Pin to the right'));
+      pin.setAttribute('aria-pressed', 'false');
+      pin.addEventListener('click', () => {
+        if (w._docked) setDocked(key, w, false);
+        else if (canDock()) setDocked(key, w, true);
+      });
+      w._pin = pin;
+      pin.hidden = !canDock();
+      const last = grip.children ? [...grip.children].pop() : null;
+      grip.insertBefore(pin, last?.matches?.('button') ? last : null);
+      if (state.opts.dock?.[0] === key && canDock()) setDocked(key, w, true, false);
+    }
+    // "Expand" and "Open in a separate window": buttons in the header before the cross, as the pin
+    const headButton = (icon, title, onClick) => {
+      const b = btn('fc-ib fc-win-act', icon, title);
+      b.setAttribute('aria-pressed', 'false');
+      b.addEventListener('click', onClick);
+      const last = grip.children ? [...grip.children].pop() : null;
+      grip.insertBefore(b, last?.matches?.('button') ? last : null);
+      return b;
+    };
+    if (expand && !EMB) w._exp = headButton(P.expand, T('Expand'), () => maxWin(key, w, !w._max));
+    if (popout && popoutOk()) w._pop = headButton(P.popout, T('Open in a separate window'), () => popOut(key, w, !w._out));
+    // The corner for a finger (CSS resize has no handle for touch; shown on a coarse pointer only — fire-charts.css)
+    const size = el('span', 'fc-win-size');
+    size.title = T('Drag to resize');
+    size.addEventListener('pointerdown', (e) => {
+      if (w._docked || w._max || w._out || e.button) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const r = root.getBoundingClientRect();
+      const at = winBox(w, r);
+      const from = { x: e.clientX, y: e.clientY };
+      const move = (m) => putWin(w, fitWin({ ...at, width: at.width + m.clientX - from.x, height: at.height + m.clientY - from.y }, r));
+      const up = () => {
+        document.removeEventListener('pointermove', move);
+        document.removeEventListener('pointerup', up);
+        document.removeEventListener('pointercancel', up);
+        keepWin(key, w);
+      };
+      document.addEventListener('pointermove', move);
+      document.addEventListener('pointerup', up);
+      document.addEventListener('pointercancel', up);
+    });
+    w._size = size;
+    w.appendChild(size);
+    return w;
+  }
+  // The terminal changed its width: a pinned window floats while the terminal is narrow, and is pinned again once wider.
+  // Called on 'resize' and on a change of the width of the top bar (the terminal's width): with a pinned window the
+  // charts may already be at their least width (360 px), the grid does not change, and 'resize' never comes
+  function fitDock() {
+    for (const [key, w] of wins) {
+      if (!w._pin) continue;
+      w._pin.hidden = !canDock();
+      if (w._docked && !canDock()) setDocked(key, w, false, false);
+      else if (!w._docked && state.opts.dock?.[0] === key && canDock()) setDocked(key, w, true, false);
+    }
+  }
+  // The terminal changed its size: the windows stay inside it
+  on('resize', () => {
+    fitDock();
+    for (const [key, w] of wins) if (!w._docked && w.classList.contains('fc-win-free')) placeWin(key, w);
+  });
+  on('destroy', () => [...wins.keys()].forEach(closeWindow));
   // Embedded: the last press was inside the chart or its menus — the shortcuts are still its own
   // when the focus has fallen back to the page body (a menu that was clicked is gone)
   let embedPressed = false;
@@ -914,7 +1631,7 @@ export async function createFireChart(root, opts = {}) {
             const last = cell.raw[cell.raw.length - 1].timestamp;
             // The page was away for longer than a refresh covers: candles are missing between
             // the chart and the answer — the chart is loaded anew, not continued over a hole
-            if (gap || (bars.length > 1 && bars[0].timestamp > last)) return void loadCell(cell);
+            if (gap || (bars.length > 1 && bars[0].timestamp > last)) return void loadCell(cell, { keepScale: true });
             const fed = [];
             for (const b of bars) {
               if (b.timestamp < last) continue;
@@ -943,59 +1660,187 @@ export async function createFireChart(root, opts = {}) {
     };
   }
 
+  // The legend of an indicator: its own (C.fitTooltip), the buttons, the fold of the price pane
+  const tipOf = (cell, x) => {
+    const own = C.fitTooltip(ownTips.get(x.n));
+    return (args) => {
+      const out = own(args) || {};
+      if (!Array.isArray(cell.tipBase)) return out;
+      const mains = x.main ? cell.st.inds.filter((y) => y.main && cell.made?.has(y)) : [];
+      const first = mains.length > 1 && mains[0] === x;
+      // "Hide all" / "Show all": on the first legend of the chart (over the price if any there), with two indicators or more
+      const made = cell.st.inds.filter((y) => cell.made?.has(y));
+      const lead = made.length > 1 && (made.find((y) => y.main) || made[0]) === x;
+      const all = lead ? (made.every((y) => y.h === 1) ? 'hidden' : 'shown') : '';
+      const features = ownButtons(cell, x, C.legendFeatures(cell.tipBase, { hidden: x.h === 1, fold: first ? (cell.st.fold === 1 ? 'shut' : 'open') : '', all }));
+      if (mains.length > 1 && cell.st.fold === 1) return C.foldedTip(out, { first, label: T('Indicators ({n})').replace('{n}', mains.length), features: features.filter((f) => f.id === 'fold' || f.id === 'eyes') });
+      return { ...out, features };
+    };
+  };
+  // The icons of modules with `when` (ctx.indicators.legendButton): not in the default list of the theme
+  // (a legend drawn without tipOf would show them always) — asked here, legend by legend, and put
+  // before the close button, in its look
+  const ownButtons = (cell, x, features) => {
+    const asked = legendButtons.filter((b) => b.when);
+    const close = features.findIndex((f) => f?.id === 'close');
+    if (!asked.length || close < 0) return features;
+    const plain = features[close];
+    const add = [];
+    for (const b of asked) {
+      let v = false;
+      try {
+        v = b.when(cell, x);
+      } catch (e) {
+        report(e, `legend button ${b.id}`);
+      }
+      if (v) add.push({ ...plain, id: `x-${b.id}`, content: { ...plain.content, path: typeof v === 'string' ? v : b.path } });
+    }
+    return add.length ? [...features.slice(0, close), ...add, ...features.slice(close)] : features;
+  };
+  // The height of the pane of a hidden indicator: the row of its legend, to show it again
+  const HIDDEN_PANE = 28;
   function applyIndicators(cell) {
     // An indicator of the pack that is not loaded yet: the chart is drawn without it now and once more when the pack is in
     if (!pack && cell.st.inds.some((x) => packNames.has(x.n))) loadPack();
     cell.chart.removeIndicator();
     // Panes below the price take at most 60% of the chart together: with five of them at full height the candles would get a strip
-    const panes = cell.st.inds.filter((x) => !x.main && (pack || !packNames.has(x.n))).length;
+    const panes = cell.st.inds.filter((x) => !x.main && x.h !== 1 && (pack || !packNames.has(x.n))).length;
     const room = (cell.holder?.clientHeight || 0) * 0.6;
     const paneHeight = (regular) => (room > 0 && panes ? Math.max(40, Math.min(regular, Math.floor(room / panes))) : regular);
+    cell.made = new Set();
     for (const x of cell.st.inds) {
       // not registered yet: the engine has nothing to create
       if (!pack && packNames.has(x.n)) continue;
-      const create = { name: x.n };
-      if (x.p?.length) create.calcParams = x.p;
+      // On a narrow or low pane the legend keeps the name, the parameters and the buttons; the values show with the crosshair
+      const create = { name: x.n, createTooltipDataSource: tipOf(cell, x) };
+      // `p` (empty — the engine's own lengths); an indicator with its moving averages off gets none (C.engineParams)
+      const params = C.engineParams(x, x.p?.length ? x.p : null);
+      if (params) create.calcParams = params;
       // A candle without volume (the open day of some datafeeds) is "no data", not a zero bar — C.volumeCalc
       if (x.n === 'VOL') create.calc = (bars, ind) => C.volumeCalc(bars, ind.calcParams, ind.figures.slice(0, ind.calcParams.length).map((f) => f.key));
       // The engine counts the average traded price from turnover; a datafeed without it would get a line at zero — C.avpCalc
       if (x.n === 'AVP') create.calc = (bars) => C.avpCalc(bars);
+      // Hidden: on the chart with its legend (the eye shows it again), but neither counted nor drawn
+      if (x.h === 1) {
+        create.visible = false;
+        create.calc = (bars) => bars.map(() => ({}));
+        // and its pane of a legend row widens no axis: no decimals of the engine's default (the width of the
+        // crosshair label is measured with them) and no ticks — "6.0000" there made the price axis wider
+        if (!x.main) create.precision = 0;
+      }
       if (x.main) cell.chart.createIndicator({ ...create, paneId: 'candle_pane' }, true);
       else {
         const paneId = subPane(x.n);
         cell.chart.createIndicator({ ...create, paneId }, false);
-        cell.chart.setPaneOptions({ id: paneId, height: paneHeight(x.n === 'VOL' ? 72 : 96), minHeight: 40 });
+        cell.chart.setPaneOptions(x.h === 1 ? { id: paneId, height: HIDDEN_PANE, minHeight: HIDDEN_PANE } : { id: paneId, height: paneHeight(x.n === 'VOL' ? 72 : 96), minHeight: 40 });
+        if (x.h === 1) cell.chart.overrideYAxis?.({ paneId, createTicks: () => [] });
       }
+      cell.made.add(x);
+      lookIndicator(cell, x);
     }
     // removeIndicator() above took everything off: the drawing of the chart kind and the modules' own indicators too
     cell.kindOn = false;
     kinds?.attach(cell);
     emit('cell:indicators', cell);
   }
+  /** Hide an indicator of a chart or show it again: it stays on the chart and in the state, with its legend. */
+  function setHidden(cell, x, hide) {
+    if (!x || (x.h === 1) === Boolean(hide)) return;
+    if (hide) x.h = 1;
+    else delete x.h;
+    save();
+    applyIndicators(cell);
+  }
+  // All indicators of a chart at once (the two eyes on its first legend, "Hide all" in the Indicators dialog):
+  // the same field `h` of each item, one rebuild
+  function setAllHidden(cell, hide) {
+    const change = cell.st.inds.filter((x) => (x.h === 1) !== Boolean(hide));
+    if (!change.length) return;
+    for (const x of change) {
+      if (hide) x.h = 1;
+      else delete x.h;
+    }
+    save();
+    applyIndicators(cell);
+  }
   const subPane = (name) => `sub_${name}`;
   const paneOf = (x) => (x.main ? 'candle_pane' : subPane(x.n));
+  // An item of cell.st.inds off its chart: the cross of its legend, ctx.indicators.remove (a line picked on the chart)
+  function removeInd(cell, x) {
+    const idx = cell.st.inds.indexOf(x);
+    if (idx < 0) return false;
+    cell.st.inds.splice(idx, 1);
+    cell.chart.removeIndicator({ paneId: paneOf(x), name: x.n });
+    save();
+    return true;
+  }
+  // The engine's indicator of an item of cell.st.inds, or null
+  const indicatorOf = (cell, x) => [].concat(cell.chart.getIndicators?.({ paneId: paneOf(x), name: x.n }) || [])[0] || null;
+  // The user's look of the lines (`s.l`, C.styleFigures) over the indicator's own figures, regenerated ones too
+  const ownFigures = new WeakMap(); // engine indicator → { figures, regen }
+  function lookIndicator(cell, x) {
+    const ind = indicatorOf(cell, x);
+    if (!ind) return;
+    let base = ownFigures.get(ind);
+    const lines = x.s?.l;
+    if (!lines && !base) return;
+    if (!base) ownFigures.set(ind, (base = { figures: ind.figures, regen: typeof ind.regenerateFigures === 'function' ? ind.regenerateFigures : null }));
+    let looks = null;
+    const colorOf = (f) => {
+      if (!looks) looks = C.figureLooks({ ...ind, figures: base.figures, result: [] }, cell.chart.getStyles?.()?.indicator);
+      return looks.find((l) => l.key === f.key)?.style.color || null;
+    };
+    const opt = { colorOf, main: Boolean(x.main) };
+    const regen = base.regen;
+    const figures = regen ? regen.call(ind, ind.calcParams) : base.figures;
+    cell.chart.overrideIndicator({
+      name: x.n,
+      paneId: paneOf(x),
+      figures: lines ? C.styleFigures(figures, lines, opt) : figures,
+      ...(regen ? { regenerateFigures(params) { const own = regen.call(this, params); return lines ? C.styleFigures(own, lines, opt) : own; } } : {}),
+    });
+  }
   const scaleName = (s) => ({ normal: 'normal', log: 'logarithm', percent: 'percentage' })[s] || 'normal';
   // The scale on screen: the one saved with the chart unless a feature module
   // forces another one for now (filter 'scale' — a comparison needs percent)
   const scaleOf = (cell) => pipe('scale', cell.st.scale, cell);
   const markScale = (cell) => scaleBox.querySelectorAll('button').forEach((b) => b.classList.toggle('on', b.dataset.s === scaleOf(cell)));
-  function applyLook(cell) {
-    cell.chart.setStyles(themeStyles(cell.st.type, tab().cells.length > 1));
-    cell.chart.overrideYAxis({ paneId: 'candle_pane', name: scaleName(scaleOf(cell)) });
-    kinds?.attach(cell);
-    if (cell === active()) markScale(cell);
-    emit('cell:look', cell);
+  // A chart of a layout and a narrow one (a phone) show the candle legend next to the crosshair, without the title
+  const compactLook = (cell) => tab().cells.length > 1 || C.narrowChart(cell.holder?.clientWidth);
+  // A price range the user set by hand outlives a new look (price-scale.js):
+  // the theme, a narrower box, a chart kind, the modules on 'cell:look' all
+  // override the axis. `fit` — the user asked for a scale (its button): the
+  // axis fits the candles again.
+  function applyLook(cell, { fit = false } = {}) {
+    const run = () => {
+      cell.compact = compactLook(cell);
+      const look = themeStyles(cell.st.type, cell.compact);
+      cell.tipBase = look.indicator.tooltip.features;
+      cell.chart.setStyles(look);
+      cell.chart.overrideYAxis({ paneId: 'candle_pane', name: scaleName(scaleOf(cell)) });
+      kinds?.attach(cell);
+      if (cell === active()) markScale(cell);
+      emit('cell:look', cell);
+    };
+    if (fit) run();
+    else PS.keepPriceScale(cell.chart, run);
   }
 
   // Drawings ↔ state. A point is [timestamp, price]; drawings belong to the
   // symbol and show on every chart and interval of that symbol.
   const DRAW_GROUP = 'draw';
   const overlayMode = () => ['normal', 'weak_magnet', 'strong_magnet'][state.opts.magnet] || 'normal';
-  const stylesOf = (c) => (c ? { line: { color: c }, rect: { borderColor: c, color: rgba(c, 0.14) }, polygon: { borderColor: c, color: rgba(c, 0.14) }, circle: { borderColor: c, color: rgba(c, 0.14) }, point: { color: c, borderColor: rgba(c, 0.35), activeColor: c, activeBorderColor: rgba(c, 0.35) }, text: { backgroundColor: c, borderColor: c } } : null);
+  // The engine styles of a saved drawing: its color and settings (s) through
+  // draw-style.js, every size in full (the engine merges styles: a color alone
+  // kept the width of the previous setting); neither — null, the theme's own
+  const accentColor = () => color('--fc-accent', '#2f81f7');
+  const styleFor = (c, st) => DS.engineStyles(c, st || (c ? {} : undefined), accentColor(), coarseTouch());
   const overlayEvents = (cell) => ({
     onDrawEnd: () => {
       commitDrawings(cell);
-      if (state.opts.keep && cell.tool) startTool(cell, cell.tool);
+      const t = cell.tool;
+      if (t) noteRecent(t);
+      if (state.opts.keep && t) startTool(cell, t);
       else setTool(null);
     },
     onPressedMoveEnd: (e) => {
@@ -1011,27 +1856,109 @@ export async function createFireChart(root, opts = {}) {
     },
     onSelected: (e) => selectOverlay(cell, e.overlay),
     onDeselected: () => selectOverlay(cell, null),
-    // The engine removes a drawing on a right click: the chart menu stays closed for that click
-    onRightClick: () => {
+    // A right click on a drawing opens the menu of that drawing (copy, lock, settings…);
+    // the engine would remove it — that is now the menu's "Delete"
+    onRightClick: (e) => {
       cell.menuSkip = Date.now();
+      e?.preventDefault?.();
+      // A shape still being put (the first point is down, the finger aims the second) or a tool in hand:
+      // no menu of a drawing — it would offer to copy a shape of one point
+      if (!e?.overlay?.id || cell.tool || e.overlay.isDrawing?.()) return;
+      cell.rightOn = { overlay: e.overlay, at: Date.now() };
+      // The browser's own contextmenu event opens the menu at the pointer; without one (a pen, an old browser) — at the drawing
+      setTimeout(() => {
+        if (cell.rightOn && cell.rightOn.overlay === e.overlay) {
+          cell.rightOn = null;
+          drawingMenu(cell, e.overlay, null);
+        }
+      }, 60);
     },
   });
-  const drawingOf = (cell, o) => C.normDrawing({ n: o.name, p: o.points.map((p) => [p.timestamp ?? null, p.value ?? null]), t: typeof o.extendData === 'string' ? o.extendData : '', c: o.extendData?.c || cell.colors.get(o.id) || '', lock: o.lock && !state.opts.lock });
+  // What a template draws a drawing with: its settings and color; a drawing being
+  // put takes the default look of its tool ("Save as default", state.dt)
+  function drawingLook(cell, o) {
+    if (!o) return null;
+    const own = o.id ? cell.styles.get(o.id) : undefined;
+    const c = (o.id && cell.colors.get(o.id)) || '';
+    if (own || c) return { s: own || null, color: c || accentColor() };
+    const def = !cell.drawn.has(o.id) ? state.dt?.[o.name] : null;
+    if (!def) return null;
+    const { c: dc, ...ds } = def;
+    return { s: Object.keys(ds).length ? ds : null, color: dc || accentColor() };
+  }
+  // Points tied to the screen (a tool with anchor: 'screen'): shares of the price pane ↔ the engine's time and price
+  const paneSize = (cell) => cell.chart.getSize?.('candle_pane', 'main') || { width: 0, height: 0 };
+  function screenToPoint(cell, pt) {
+    const { width, height } = paneSize(cell);
+    const at = [].concat(cell.chart.convertFromPixel?.([DS.screenToPixel(pt, width, height)], { paneId: 'candle_pane' }) || [])[0];
+    return at ? { ...(Number.isFinite(at.timestamp) ? { timestamp: at.timestamp } : {}), ...(Number.isFinite(at.dataIndex) ? { dataIndex: at.dataIndex } : {}), ...(Number.isFinite(at.value) ? { value: at.value } : {}) } : {};
+  }
+  function pointsToScreen(cell, points) {
+    const { width, height } = paneSize(cell);
+    const px = [].concat(cell.chart.convertToPixel?.(points.map((p) => ({ timestamp: p.timestamp, dataIndex: p.dataIndex, value: p.value })), { paneId: 'candle_pane' }) || []);
+    return points.map((p, i) => (px[i] && Number.isFinite(px[i].x) && Number.isFinite(px[i].y) ? DS.pixelToScreen(px[i], width, height) : null));
+  }
+  // Drawings tied to the screen keep their place while the chart scrolls, zooms and changes size
+  function placeScreen(cell) {
+    for (const [id, d] of cell.drawn) {
+      if (!d.p.some(C.screenPoint) || cell.chart.getOverlays({ id })[0]?.isDrawing?.()) continue;
+      cell.chart.overrideOverlay({ id, points: d.p.map((pt) => (C.screenPoint(pt) ? screenToPoint(cell, pt) : { timestamp: pt[0], value: pt[1] })) });
+    }
+  }
+  const drawingOf = (cell, o) => {
+    // A drawing just put: the default look of its tool becomes its own
+    if (!cell.drawn.has(o.id) && !cell.styles.has(o.id) && !cell.colors.has(o.id) && state.dt?.[o.name]) {
+      const { c: dc, ...ds } = state.dt[o.name];
+      if (dc) cell.colors.set(o.id, dc);
+      if (Object.keys(ds).length) cell.styles.set(o.id, ds);
+    }
+    const screen = toolMeta(o.name).anchor === 'screen' ? pointsToScreen(cell, o.points) : null;
+    return C.normDrawing({
+      n: o.name,
+      p: o.points.map((p, i) => screen?.[i] || [p.timestamp ?? null, p.value ?? null]),
+      t: typeof o.extendData === 'string' ? o.extendData : '',
+      c: o.extendData?.c || cell.colors.get(o.id) || '',
+      lock: cell.locks.has(o.id),
+      s: cell.styles.get(o.id),
+    });
+  };
+  // The list of the symbol in its order. A drawing of a tool this terminal does not
+  // have (a pack switched off or still on its way, a newer version of the library)
+  // is not on the chart but stays in the list at its place (cell.slots)
   function serialize(cell, without = null) {
     const out = [];
+    const seen = new Set();
+    const live = new Map();
     for (const o of cell.chart.getOverlays({ groupId: DRAW_GROUP })) {
-      if (o.isDrawing?.() || (without && o.id === without)) continue;
-      const d = drawingOf(cell, o);
-      if (!d) continue;
-      out.push(d);
-      cell.drawn.set(o.id, d);
+      if (o.isDrawing?.()) continue;
+      live.set(o.id, o);
     }
-    return out;
+    const slots = [];
+    const take = (o) => {
+      seen.add(o.id);
+      if (without && o.id === without) return;
+      const d = drawingOf(cell, o);
+      if (!d) return;
+      out.push(d);
+      slots.push({ id: o.id });
+      cell.drawn.set(o.id, d);
+    };
+    for (const slot of cell.slots || []) {
+      if (slot.pending) {
+        out.push(slot.pending);
+        slots.push(slot);
+      } else if (live.has(slot.id)) take(live.get(slot.id));
+    }
+    for (const o of live.values()) if (!seen.has(o.id)) take(o);
+    // The order of the chart's drawings as now saved: the list of drawings and the next save read it
+    cell.slots = slots.slice(0, C.LIMITS.drawPer);
+    return out.slice(0, C.LIMITS.drawPer);
   }
-  // Is a drawing on screen: not while "Hide drawings" is on, and not when a
+  // Is a drawing on screen: not while "Hide drawings" is on, not when the drawing
+  // itself is hidden or set to other intervals (s.h, s.iv), and not when a
   // feature module says no (filter 'drawing:show' — a replay keeps what was
   // drawn on later candles out of sight). A hidden drawing stays in the state.
-  const drawShown = (cell, d) => !state.opts.hide && pipe('drawing:show', true, cell, d) !== false;
+  const drawShown = (cell, d) => !state.opts.hide && C.drawShownOn(d?.s, IV.tfMs(cell.st.tf)) && pipe('drawing:show', true, cell, d) !== false;
   // Re-asks the filter for every drawing of the chart (ctx.refreshDrawings):
   // only the drawings whose answer changed are touched
   function showDrawings(cell) {
@@ -1049,20 +1976,34 @@ export async function createFireChart(root, opts = {}) {
     cell.silent = false;
     cell.colors = new Map();
     cell.drawn = new Map();
+    cell.styles = new Map();
+    cell.locks = new Set();
+    cell.slots = [];
     for (const d of state.draw[cell.st.ref] || []) {
-      const id = cell.chart.createOverlay({
+      // A tool of a pack that is not loaded yet: the pack is asked for, the drawing waits in its slot
+      const meta = toolMeta(d.n);
+      if (meta.load && !meta.loaded) wantPack(meta).catch(() => {});
+      const id = meta.load && !meta.loaded ? null : cell.chart.createOverlay({
         name: d.n,
         groupId: DRAW_GROUP,
-        points: d.p.map(([timestamp, value]) => ({ ...(timestamp !== null ? { timestamp } : {}), ...(value !== null ? { value } : {}) })),
+        points: d.p.map((pt) => (C.screenPoint(pt) ? screenToPoint(cell, pt) : { ...(pt[0] !== null ? { timestamp: pt[0] } : {}), ...(pt[1] !== null ? { value: pt[1] } : {}) })),
         extendData: d.t || undefined,
-        styles: stylesOf(d.c),
+        styles: styleFor(d.c, d.s),
         lock: Boolean(d.lock) || state.opts.lock,
         visible: drawShown(cell, d),
+        ...(d.s?.z ? { zLevel: d.s.z } : {}),
         mode: overlayMode(),
         ...overlayEvents(cell),
       });
-      if (id && d.c) cell.colors.set(id, d.c);
-      if (id) cell.drawn.set(id, d);
+      if (!id) {
+        cell.slots.push({ pending: d });
+        continue;
+      }
+      cell.slots.push({ id });
+      if (d.c) cell.colors.set(id, d.c);
+      if (d.s) cell.styles.set(id, d.s);
+      if (d.lock) cell.locks.add(id);
+      cell.drawn.set(id, d);
     }
   }
   // Undo / redo history of drawings, per symbol
@@ -1086,6 +2027,26 @@ export async function createFireChart(root, opts = {}) {
     for (const other of cells) if (other !== cell && other.st.ref === ref) drawFromState(other);
     syncButtons();
     emit('drawings', ref, { prev, next });
+  }
+  // Drawings a module adds for the user (ctx.addDrawings): saved form, cleaned
+  // by normDrawing, appended to the symbol's list within LIMITS.drawPer and
+  // undoable in one step, like a drawing made by hand
+  function addDrawings(ref, list) {
+    if (!C.okRef(ref)) return 0;
+    const prev = state.draw[ref] || [];
+    if (!prev.length && Object.keys(state.draw).length >= C.LIMITS.drawRefs) return 0;
+    const next = [...prev, ...addable(ref, (Array.isArray(list) ? list : []).map(C.normDrawing).filter(Boolean))].slice(0, C.LIMITS.drawPer);
+    if (next.length <= prev.length) return 0;
+    const h = histOf(ref);
+    h.undo.push(prev);
+    if (h.undo.length > 60) h.undo.shift();
+    h.redo = [];
+    state.draw[ref] = next;
+    save();
+    for (const c of cells) if (c.st.ref === ref) drawFromState(c);
+    syncButtons();
+    emit('drawings', ref, { prev, next });
+    return next.length - prev.length;
   }
   function stepHistory(dir) {
     const cell = active();
@@ -1117,23 +2078,44 @@ export async function createFireChart(root, opts = {}) {
       return;
     }
     selBar.textContent = '';
-    for (const c of DRAW_COLORS) {
-      const b = btn(`fc-sw${(cell.colors.get(overlay.id) || '') === c ? ' on' : ''}`, '', c ? c : T('Theme color'));
-      b.style.setProperty('--sw', c || 'var(--fc-accent)');
-      b.addEventListener('click', () => {
-        if (c) cell.colors.set(overlay.id, c);
-        else cell.colors.delete(overlay.id);
-        cell.chart.overrideOverlay({ id: overlay.id, styles: stylesOf(c) || themeStyles(cell.st.type).overlay });
-        commitDrawings(cell);
-        selectOverlay(cell, overlay);
-      });
-      selBar.appendChild(b);
-    }
+    const id = overlay.id;
+    // The color: one button with the color of the drawing; the palette under it
+    const sw = btn('fc-sw fc-sw-pick', '', T('Color'));
+    sw.style.setProperty('--sw', cell.colors.get(id) || 'var(--fc-accent)');
+    sw.addEventListener('click', () => openPop(sw, 'fc-menu fc-draw-pal', colorFill(cell, overlay)));
+    selBar.appendChild(sw);
+    // Width and kind of the line
+    const st = cell.styles.get(id) || {};
+    const lineBtn = btn('fc-ib', lineIcon(st.w || 1, st.d || 0), T('Line'));
+    lineBtn.addEventListener('click', () => openPop(lineBtn, 'fc-menu', lineFill(cell, overlay)));
+    selBar.appendChild(lineBtn);
+    const gear = btn('fc-ib', P.gear, T('Settings'));
+    gear.addEventListener('click', () => openDrawSettings(cell, overlay));
+    selBar.appendChild(gear);
+    const locked = cell.locks.has(id);
+    const lockOne = btn(`fc-ib${locked ? ' on' : ''}`, P.lock, locked ? T('Unlock') : T('Lock'));
+    lockOne.addEventListener('click', () => {
+      restyle(cell, overlay, { lock: !cell.locks.has(id) });
+      selectOverlay(cell, overlay);
+    });
+    selBar.appendChild(lockOne);
+    // A copy of the drawing a little aside (the same as "Duplicate" in its menu)
+    const dup = btn('fc-ib', P.copy, T('Duplicate'));
+    dup.addEventListener('click', () => duplicateDrawing(cell, overlay));
+    selBar.appendChild(dup);
+    const more = btn('fc-ib', P.dots, T('More'));
+    more.addEventListener('click', () => drawingMenu(cell, overlay, more));
+    selBar.appendChild(more);
     // Buttons a feature module gave its tool (ctx.tools.add(…, { actions })): settings and the like
     for (const a of toolActions.get(overlay.name) || []) {
       // `drawing` — the saved form of the drawing; `on` — whether the button shows as active right now
       const drawing = () => cell.drawn.get(overlay.id) || drawingOf(cell, overlay);
       const b = btn(`fc-ib${typeof a.on === 'function' && guard(() => a.on({ cell, overlay, drawing: drawing() }), 'tool action') ? ' on' : ''}`, a.icon || '', a.title || '');
+      // `off` — shown dimmed (the tool has no such thing yet); the click still goes to onClick, which says why
+      if (a.off) {
+        b.classList.add('off');
+        b.setAttribute('aria-disabled', 'true');
+      }
       b.addEventListener('click', () => a.onClick({ cell, overlay, drawing: drawing(), button: b, setText: (text) => setDrawingText(cell, overlay, text) }));
       selBar.appendChild(b);
     }
@@ -1143,6 +2125,359 @@ export async function createFireChart(root, opts = {}) {
     selBar.hidden = false;
     placeSelBar(cell, overlay);
   }
+  // The bar of a selected drawing shows what it has now: after a change from the bar or from the menu of
+  // the drawing — drawn anew, but only while that drawing is the selected one
+  const reselect = (cell, overlay) => cell.selected === overlay.id && selectOverlay(cell, overlay);
+  // The palette and the line popup: one fill for the bar of a selected drawing and for its menu (a right
+  // click, a long press), so both change the drawing the same way
+  const colorFill = (cell, overlay) => (p) => {
+    const now = cell.colors.get(overlay.id) || '';
+    const row = el('div', 'fc-draw-sws');
+    for (const c of DRAW_COLORS) {
+      const b = btn(`fc-sw${now === c ? ' on' : ''}`, '', c ? c : T('Theme color'));
+      b.style.setProperty('--sw', c || 'var(--fc-accent)');
+      b.addEventListener('click', () => {
+        closePop();
+        restyle(cell, overlay, { c });
+        reselect(cell, overlay);
+      });
+      row.appendChild(b);
+    }
+    // Any color: the browser's own picker
+    const own = el('input', 'fc-draw-own');
+    own.type = 'color';
+    own.title = T('Other color');
+    own.value = /^#[0-9a-f]{6}$/i.test(now) ? now : '#2f81f7';
+    own.addEventListener('change', () => {
+      closePop();
+      restyle(cell, overlay, { c: own.value.toLowerCase() });
+      reselect(cell, overlay);
+    });
+    row.appendChild(own);
+    p.appendChild(row);
+  };
+  const lineFill = (cell, overlay) => (p) => {
+    const id = overlay.id;
+    const st = cell.styles.get(id) || {};
+    for (const w of C.DRAW_STYLE.widths) {
+      const b = btn(`fc-mi${(st.w || 1) === w ? ' on' : ''}`, `${lineIcon(w, 0)}<span>${w} px</span>`);
+      b.addEventListener('click', () => {
+        closePop();
+        restyle(cell, overlay, { s: { ...(cell.styles.get(id) || {}), w } });
+        reselect(cell, overlay);
+      });
+      p.appendChild(b);
+    }
+    for (const [d, title] of [[0, T('Solid')], [1, T('Dashed')], [2, T('Dotted')]]) {
+      const b = btn(`fc-mi${(st.d || 0) === d ? ' on' : ''}`, `${lineIcon(2, d)}<span>${esc(title)}</span>`);
+      b.addEventListener('click', () => {
+        closePop();
+        restyle(cell, overlay, { s: { ...(cell.styles.get(id) || {}), d: d || undefined } });
+        reselect(cell, overlay);
+      });
+      p.appendChild(b);
+    }
+  };
+  // A dot of the color of a drawing for its menu
+  const colorDot = (c) => `<svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true"><circle cx="10" cy="10" r="6" fill="${esc(c || 'var(--fc-accent)')}"/></svg>`;
+  // An icon of a line of this width and kind (0 solid, 1 dashed, 2 dotted)
+  const lineIcon = (w, d) => `<svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="${Math.min(4, w)}" stroke-linecap="${d === 2 ? 'round' : 'butt'}"${d === 1 ? ' stroke-dasharray="4 3"' : d === 2 ? ' stroke-dasharray="0.1 4"' : ''}><path d="M3 10h14"/></svg>`;
+  // One drawing changed in place: color (c), settings (s), lock — on screen at once,
+  // saved and undoable like a move (commitDrawings), the selection stays
+  function restyle(cell, overlay, { c, s: next, lock } = {}, commit = true) {
+    const id = overlay.id;
+    if (c !== undefined) {
+      if (c) cell.colors.set(id, c);
+      else cell.colors.delete(id);
+    }
+    if (next !== undefined) {
+      const clean = C.normDrawStyle(next);
+      if (clean) cell.styles.set(id, clean);
+      else cell.styles.delete(id);
+    }
+    if (lock !== undefined) {
+      if (lock) cell.locks.add(id);
+      else cell.locks.delete(id);
+    }
+    const st = cell.styles.get(id);
+    const col = cell.colors.get(id) || '';
+    const was = cell.drawn.get(id);
+    cell.chart.overrideOverlay({
+      id,
+      styles: styleFor(col, st) || themeStyles(cell.st.type).overlay,
+      lock: cell.locks.has(id) || state.opts.lock,
+      zLevel: st?.z || 0,
+      visible: drawShown(cell, { n: overlay.name, p: was?.p || [], ...(st ? { s: st } : {}) }),
+    });
+    if (commit) commitDrawings(cell);
+  }
+  // A new list of drawings of a symbol as one undoable step (paste, duplicate,
+  // "remove all of this kind", removing a drawing of a missing tool): every
+  // chart of the symbol redraws, the 'drawings' event says what changed
+  function setDrawList(ref, next) {
+    const prev = state.draw[ref] || [];
+    const list = next.map(C.normDrawing).filter(Boolean).slice(0, C.LIMITS.drawPer);
+    if (JSON.stringify(prev) === JSON.stringify(list)) return false;
+    if (!prev.length && list.length && Object.keys(state.draw).length >= C.LIMITS.drawRefs) return false;
+    const h = histOf(ref);
+    h.undo.push(prev);
+    if (h.undo.length > 60) h.undo.shift();
+    h.redo = [];
+    if (list.length) state.draw[ref] = list;
+    else delete state.draw[ref];
+    save();
+    for (const c of cells) if (c.st.ref === ref) drawFromState(c);
+    syncButtons();
+    emit('drawings', ref, { prev, next: list });
+    return true;
+  }
+  // Drawings about to be added in one go — a paste, a duplicate, ctx.addDrawings — pass the
+  // filter 'drawing:add' (list, ref): a module may drop or change them (the shapes pack keeps
+  // freehand strokes within its budget). An empty answer adds nothing
+  const addable = (ref, list) => {
+    const got = pipe('drawing:add', list, ref);
+    return Array.isArray(got) ? got : list;
+  };
+  // The copied drawing (Ctrl+C, "Copy"): one per page, so it can be pasted on another tab and another symbol
+  let drawClip = null;
+  const savedOf = (cell, overlay) => cell.drawn.get(overlay.id) || drawingOf(cell, overlay);
+  function copyDrawing(cell, overlay) {
+    const d = savedOf(cell, overlay);
+    if (d) drawClip = { ...JSON.parse(JSON.stringify(d)), ref: cell.st.ref };
+  }
+  // A copy stands a little lower and to the right of the original, so that both are seen, and is
+  // not locked: a copy is made to be moved, a locked one would stay stuck beside the original
+  function shifted(cell, d, px = 16) {
+    const { lock, ...free } = d;
+    return DS.shiftDrawing(free, px, px, {
+      toPx: ([timestamp, value]) => [].concat(cell.chart.convertToPixel?.([{ timestamp, value }], { paneId: 'candle_pane' }) || [])[0],
+      fromPx: (p) => {
+        const at = [].concat(cell.chart.convertFromPixel?.([p], { paneId: 'candle_pane' }) || [])[0];
+        return at && Number.isFinite(at.timestamp) && Number.isFinite(at.value) ? [at.timestamp, at.value] : null;
+      },
+      ...paneSize(cell),
+    });
+  }
+  function pasteDrawing(cell) {
+    if (!drawClip || !cell) return false;
+    const list = state.draw[cell.st.ref] || [];
+    const { ref, ...d } = drawClip;
+    // On the same symbol the copy moves aside; on another one it goes to the middle of what
+    // the chart shows (its prices scaled to this symbol), or it would stand off the screen
+    let add;
+    if (ref === cell.st.ref) add = shifted(cell, d);
+    else {
+      const { width, height } = paneSize(cell);
+      const at = [].concat(cell.chart.convertFromPixel?.([{ x: width / 2, y: height / 2 }], { paneId: 'candle_pane' }) || [])[0];
+      const { lock, ...free } = d;
+      add = at ? DS.moveDrawingTo(free, at.timestamp, at.value) : free;
+    }
+    const ok = addable(cell.st.ref, [add]);
+    return ok.length ? setDrawList(cell.st.ref, [...list, ...ok]) : false;
+  }
+  function duplicateDrawing(cell, overlay) {
+    const d = savedOf(cell, overlay);
+    const ok = d ? addable(cell.st.ref, [shifted(cell, d)]) : [];
+    if (ok.length) setDrawList(cell.st.ref, [...(state.draw[cell.st.ref] || []), ...ok]);
+  }
+  function removeKind(cell, name) {
+    const list = state.draw[cell.st.ref] || [];
+    const n = list.filter((d) => d.n === name).length;
+    if (!n || !confirm(`${T('Remove all drawings of this kind on this chart?')} (${n})`)) return;
+    setDrawList(cell.st.ref, list.filter((d) => d.n !== name));
+  }
+  // Layers: a drawing goes above or below all the others (s.z)
+  function layer(cell, overlay, up) {
+    const zs = [...cell.styles.values()].map((x) => x.z || 0);
+    const z = up ? Math.min(C.DRAW_STYLE.layer, Math.max(0, ...zs) + 1) : Math.max(-C.DRAW_STYLE.layer, Math.min(0, ...zs) - 1);
+    restyle(cell, overlay, { s: { ...(cell.styles.get(overlay.id) || {}), z } });
+  }
+  // The text of a drawing after it was put: a text tool's own text (t), another tool's text on it (s.tx)
+  function editText(cell, overlay) {
+    const d = savedOf(cell, overlay);
+    if (TEXT_TOOLS.has(overlay.name)) {
+      const v = prompt(T('Enter text'), d?.t || '');
+      if (v !== null && v.trim()) setDrawingText(cell, overlay, v);
+      return;
+    }
+    const v = prompt(T('Enter text'), cell.styles.get(overlay.id)?.tx || '');
+    if (v !== null) restyle(cell, overlay, { s: { ...(cell.styles.get(overlay.id) || {}), tx: v.trim() || undefined } });
+  }
+  const hasSetting = (name, key) => (toolMeta(name).settings || ['line']).includes(key);
+  // The menu of a drawing: a right click on it or "More" on its bar
+  function drawingMenu(cell, overlay, anchor, at = null) {
+    if (!overlay) return;
+    // `at` — a place inside the chart holder; without it — the first point of the drawing
+    const spotXY = () => {
+      const r = cell.holder.getBoundingClientRect();
+      const b = cell.box.getBoundingClientRect();
+      const pt = at || [].concat(cell.chart.convertToPixel?.([overlay.points?.[0] || {}], { paneId: 'candle_pane', absolute: true }) || [])[0] || { x: 40, y: 40 };
+      return { left: Math.round((pt.x || 0) + r.left - b.left), top: Math.round((pt.y || 0) + r.top - b.top) };
+    };
+    // Where what the menu opens next (the palette, the line, a module's own popup) stands: under
+    // "More" when the menu came from it, else one spot of the chart at the place of the menu
+    const spot = () => {
+      if (anchor) return anchor;
+      if (!cell.menuSpot || !cell.box.contains(cell.menuSpot)) {
+        cell.menuSpot = el('i', 'fc-menu-spot');
+        cell.box.appendChild(cell.menuSpot);
+      }
+      const { left, top } = spotXY();
+      cell.menuSpot.style.cssText = `position:absolute;width:0;height:0;left:${left}px;top:${top}px`;
+      return cell.menuSpot;
+    };
+    let place = anchor;
+    if (!place) {
+      place = el('i');
+      const { left, top } = spotXY();
+      place.style.cssText = `position:absolute;width:0;height:0;left:${left}px;top:${top}px`;
+      cell.box.appendChild(place);
+    }
+    const id = overlay.id;
+    const locked = cell.locks.has(id);
+    const title = T(toolOf(overlay.name)?.[1] || overlay.name);
+    const st = cell.styles.get(id) || {};
+    // Buttons a feature module gave the tool (the alert on a drawing, sides of a channel…): the same as on the bar
+    const drawing = () => cell.drawn.get(id) || drawingOf(cell, overlay);
+    const modItems = (toolActions.get(overlay.name) || []).map((a) => [
+      a.icon || '',
+      a.title || '',
+      () => a.onClick({ cell, overlay, drawing: drawing(), button: spot(), setText: (text) => setDrawingText(cell, overlay, text) }),
+      typeof a.on === 'function' && Boolean(guard(() => a.on({ cell, overlay, drawing: drawing() }), 'tool action')),
+      Boolean(a.off),
+      true,
+    ]);
+    const items = [
+      [P.gear, T('Settings'), () => openDrawSettings(cell, overlay)],
+      ...(TEXT_TOOLS.has(overlay.name) || hasSetting(overlay.name, 'text') ? [[P.text, T('Edit text'), () => editText(cell, overlay)]] : []),
+      [colorDot(cell.colors.get(id)), `${T('Color')}…`, () => openPop(spot(), 'fc-menu fc-draw-pal', colorFill(cell, overlay)), false, false, true],
+      ...(hasSetting(overlay.name, 'line') || hasSetting(overlay.name, 'levels') ? [[lineIcon(st.w || 1, st.d || 0), `${T('Line')}…`, () => openPop(spot(), 'fc-menu', lineFill(cell, overlay)), false, false, true]] : []),
+      [P.lock, locked ? T('Unlock') : T('Lock'), () => restyle(cell, overlay, { lock: !locked }), locked],
+      [P.copy, T('Duplicate'), () => duplicateDrawing(cell, overlay)],
+      [P.copy, `${T('Copy')}  Ctrl+C`, () => copyDrawing(cell, overlay)],
+      ...(drawClip ? [[P.copy, `${T('Paste')}  Ctrl+V`, () => pasteDrawing(cell)]] : []),
+      ...modItems,
+      [P.hide, T('Hide'), () => restyle(cell, overlay, { s: { ...(cell.styles.get(id) || {}), h: 1 } })],
+      [P.front, T('Bring to front'), () => layer(cell, overlay, true)],
+      [P.back, T('Send to back'), () => layer(cell, overlay, false)],
+      [P.tree, T('Drawings on this chart'), () => openTree()],
+      [P.trash, `${T('Remove all of this kind')}: ${title}`, () => removeKind(cell, overlay.name)],
+      [P.trash, T('Delete'), () => cell.chart.removeOverlay({ id })],
+    ];
+    openPop(place, 'fc-menu', (p) => {
+      // [icon, label, action, ticked, off, opens a popup of its own]
+      for (const [icon, label, fn, on, off, opens] of items) {
+        const b = btn(`fc-mi${on ? ' on' : ''}${off ? ' off' : ''}`, `${icon}<span>${esc(label)}</span>`);
+        b.addEventListener('click', () => {
+          closePop();
+          fn();
+          // The bar of the selected drawing shows the change (the lock, a module's side); a popup the item opened stays
+          if (!opens || !pop) reselect(cell, overlay);
+        });
+        p.appendChild(b);
+      }
+    }, () => place !== anchor && place.remove());
+  }
+  // The settings window and the list of drawings live in draw-ui.js, fetched
+  // the first time somebody opens one of them
+  let drawUi = null;
+  const loadDrawUi = () => drawUi || (drawUi = import('./draw-ui.js').catch((e) => {
+    drawUi = null;
+    throw e;
+  }));
+  const drawKit = () => ({
+    lang, T, el, btn, esc, openDialog, closePop, svg, icons: P, C, DS, IV, colors: DRAW_COLORS,
+    meta: toolMeta, toolOf, title: (name) => T(toolOf(name)?.[1] || name), textTool: (name) => TEXT_TOOLS.has(name),
+    state: () => state, save, cells: () => cells, active, restyle, setDrawingText, commit: (cell) => commitDrawings(cell), setDrawList, savedOf,
+    pointsOf: (cell, overlay) => cell.chart.getOverlays({ id: overlay.id })[0]?.points || overlay.points || [],
+    setPoints: (cell, overlay, points) => {
+      cell.chart.overrideOverlay({ id: overlay.id, points });
+      commitDrawings(cell);
+    },
+    screen: { toPoint: screenToPoint, fromPoints: pointsToScreen },
+    priceText: (cell, v) => priceText(cell.chart, v),
+    select: (cell, id) => {
+      const o = cell.chart.getOverlays({ id })[0];
+      if (o) selectOverlay(cell, o);
+    },
+    goTo: (cell, overlay) => centerOn(cell, overlay),
+    report,
+  });
+  // "Go to the drawing": the middle of the drawing's time span in the middle of the pane
+  // (scrollToTimestamp alone leaves the point at the right edge and the drawing past it)
+  function centerOn(cell, overlay) {
+    const ts = (overlay?.points || []).map((p) => p.timestamp).filter(Number.isFinite);
+    if (!ts.length) return;
+    const mid = (Math.min(...ts) + Math.max(...ts)) / 2;
+    cell.chart.scrollToTimestamp?.(mid, 0);
+    const { width } = paneSize(cell);
+    const x = [].concat(cell.chart.convertToPixel?.([{ timestamp: mid }], { paneId: 'candle_pane' }) || [])[0]?.x;
+    if (width && Number.isFinite(x)) cell.chart.scrollByDistance?.(width / 2 - x, 0);
+  }
+  // The settings window of an indicator (ind-ui.js, on demand) — docs/API.md, "Indicators on a chart"
+  let indUi = null;
+  const loadIndUi = () => indUi || (indUi = import('./ind-ui.js').catch((e) => {
+    indUi = null;
+    throw e;
+  }));
+  const figuresOf = (cell, x) => {
+    const ind = indicatorOf(cell, x);
+    if (!ind) return [];
+    const base = ownFigures.get(ind);
+    const figures = base ? (base.regen ? base.regen.call(ind, ind.calcParams) : base.figures) : ind.figures;
+    return C.figureLooks({ ...ind, figures }, cell.chart.getStyles?.()?.indicator);
+  };
+  const indKit = () => ({
+    lang, T, el, btn, esc, svg, icons: P, C, emit, save, openWindow, closeWindow,
+    colors: LINE_COLORS,
+    label: indLabel,
+    title: indTitle,
+    alive: (cell, x) => cells.includes(cell) && cell.st.inds.includes(x),
+    own: (n) => (typeof moreIndicators.get(n)?.settings === 'function' ? moreIndicators.get(n).settings : null),
+    // The words on the button of the module's own window ("Code" of a script); null — "More settings…"
+    ownTitle: (n) => (typeof moreIndicators.get(n)?.settingsTitle === 'string' ? moreIndicators.get(n).settingsTitle : null),
+    paramFields: (cell, x, row, refresh) => paramFields(cell, x, row, refresh),
+    figures: figuresOf,
+    setHidden,
+    // `keep` — store it (a color being dragged is shown only)
+    setLook: (cell, x, look, keep = true) => {
+      const clean = C.normIndLook(look);
+      if (clean) x.s = clean;
+      else delete x.s;
+      if (keep) save();
+      lookIndicator(cell, x);
+    },
+    report,
+  });
+  // A module's indicator without lines (the volume profile) goes straight to its own settings
+  const hasLines = (n) => {
+    const d = moreIndicators.get(n);
+    const figs = d?.template ? d.template.figures : d?.lines;
+    return Array.isArray(figs) && figs.some((f) => Array.isArray(f) || ['line', 'bar', 'circle'].includes(f?.type));
+  };
+  function openIndSettings(cell, x) {
+    if (!x) return;
+    const own = moreIndicators.get(x.n)?.settings;
+    if (typeof own === 'function' && !hasLines(x.n) && typeof moreIndicators.get(x.n)?.fields !== 'function') return void own(cell, x);
+    loadIndUi().then((m) => m.openSettings(indKit(), cell, x), (e) => {
+      report(e, 'indicator settings');
+      // No connection for the window: the settings that were there before it
+      const own = moreIndicators.get(x.n)?.settings;
+      if (typeof own === 'function') own(cell, x);
+      else openIndicators(indBtn, x.n);
+    });
+  }
+  function openDrawSettings(cell, overlay) {
+    loadDrawUi().then((m) => m.openSettings(drawKit(), cell, overlay), (e) => report(e, 'drawing settings'));
+  }
+  let treePanel = null;
+  function openTree() {
+    if (!treePanel) treePanel = sidePanel({ title: T('Drawings on this chart'), width: 280, cls: 'fc-draw-tree' });
+    treePanel.show(true);
+    loadDrawUi().then((m) => m.fillTree(drawKit(), treePanel), (e) => report(e, 'drawings list'));
+  }
+  on('drawings', () => treePanel?.shown && drawUi?.then((m) => m.fillTree(drawKit(), treePanel)));
+  for (const ev of ['cell:active', 'tab:change', 'cell:ready']) on(ev, () => treePanel?.shown && drawUi?.then((m) => m.fillTree(drawKit(), treePanel)));
   // The bar stands over the chart of the drawing and away from its handles:
   // at the top of the chart, or at its bottom when a point of the drawing is
   // under the top place (PL.selectionBarPlace) — a handle under the bar could
@@ -1194,6 +2529,16 @@ export async function createFireChart(root, opts = {}) {
       cell.spaceWas = 0;
     }
     drawFromState(cell);
+    const keep = cell.scaleKeep;
+    cell.scaleKeep = null;
+    // cell.viewPut: a view the user had is back on these bars — modules leave its candle width alone
+    cell.viewPut = Boolean(keep && keep.ref === cell.st.ref && keep.tf === cell.st.tf && CV.putView(cell.chart, keep.view));
+    // The first bars of a chart built anew (another tab and back, a reload of the page): the view it had
+    if (!cell.viewSet) {
+      cell.viewSet = true;
+      const was = EMB || ownAxis(cell) ? null : viewFor(cell);
+      if (was && CV.putView(cell.chart, was.v)) cell.viewPut = true;
+    }
     // An embedded chart may be told how many candles its first frame shows (embed.bars)
     if (EMB?.bars && !cell.fitted) {
       cell.fitted = true;
@@ -1209,8 +2554,15 @@ export async function createFireChart(root, opts = {}) {
   // and time.
   function chartMenu(cell, clientX, clientY) {
     clearTimeout(cell.press);
-    if (Date.now() - (cell.menuSkip || 0) < 400) return false;
     const r = cell.holder.getBoundingClientRect();
+    // A right click on a drawing: the menu of that drawing, at the pointer
+    if (cell.rightOn && Date.now() - cell.rightOn.at < 400) {
+      const { overlay } = cell.rightOn;
+      cell.rightOn = null;
+      drawingMenu(cell, overlay, null, { x: clientX - r.left, y: clientY - r.top });
+      return true;
+    }
+    if (Date.now() - (cell.menuSkip || 0) < 400) return false;
     const x = clientX - r.left;
     const y = clientY - r.top;
     const pane = cell.chart.getSize?.('candle_pane', 'main');
@@ -1236,6 +2588,16 @@ export async function createFireChart(root, opts = {}) {
     return true;
   }
 
+  // A finger held on a drawing: the same menu as a right click on it. The engine finds the drawing
+  // under a point by itself (a locked one too — only a press that moves it is refused): it is asked
+  // with a right button press at that point, its onRightClick (overlayEvents) marks the drawing for
+  // chartMenu. Nothing under the finger — the chart menu opens as before
+  function pressDrawing(cell, x, y) {
+    const target = globalThis.document?.elementFromPoint?.(x, y);
+    if (!target || !cell.holder.contains(target) || typeof MouseEvent !== 'function') return;
+    guard(() => target.dispatchEvent(new MouseEvent('mousedown', { button: 2, buttons: 2, clientX: x, clientY: y, bubbles: true, cancelable: true })), 'drawing menu');
+  }
+
   function makeCell(st, i) {
     const box = el('div', 'fc-cell');
     const head = el('button', 'fc-cell-h');
@@ -1251,29 +2613,55 @@ export async function createFireChart(root, opts = {}) {
       timezone: C.isDaily(st.tf) ? 'UTC' : Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
       formatter: { formatDate: ({ dateTimeFormat, timestamp, template }) => K.utils.formatDate(dateTimeFormat, timestamp, C.isDaily(st.tf) ? template.replace(/\s*HH:mm(:ss)?/, '') || 'YYYY-MM-DD' : template) },
     });
-    const cell = { i, st, box, head, holder, msg, chart, info: null, gen: 0, timer: 0, feed: null, raw: [], colors: new Map(), drawn: new Map(), selected: null, tool: null, silent: false, press: 0, menuSkip: 0 };
+    const cell = { i, tabId: tab().id, layout: tab().layout, st, box, head, holder, msg, chart, info: null, gen: 0, timer: 0, feed: null, raw: [], colors: new Map(), drawn: new Map(), styles: new Map(), locks: new Set(), slots: [], selected: null, tool: null, silent: false, press: 0, menuSkip: 0 };
     if (EMB) embedCell(cell);
+    // A long press shows the crosshair and the finger then moves it (touch.js); not while a drawing has the touch
+    cell.touch = TC.touchCrosshair(chart, holder, () => Boolean(cell.tool || cell.selected || cell.panes?.active()));
+    // A finger moves the border between two panes from a wider strip than the engine's 7 px (touch.js, touchPanes);
+    // not on an embedded chart: there a vertical swipe belongs to the page
+    cell.panes = EMB ? null : TC.touchPanes(chart, holder, () => Boolean(cell.tool));
+    // The wheel over the price scale the usual way: down — squeeze the candles, up — stretch them (wheel.js)
+    cell.wheel = WH.priceScaleWheel(chart, holder);
+    // Overlay templates ask for the settings of a drawing by its chart (drawSet)
+    DRAW_OF.set(chart, (o) => drawingLook(cell, o));
+    // Drawings tied to the screen stay in place while the chart scrolls and zooms
+    for (const action of ['onScroll', 'onZoom']) chart.subscribeAction(action, () => cell.drawn.size && placeScreen(cell));
     // Where the chart stands while it is on screen: at the last candle or not (resizeWatch)
     chart.subscribeAction('onVisibleRangeChange', (range) => {
       // the engine's own size lags behind the box: the box tells whether the chart is hidden now
       if (!C.hiddenBox({ width: holder.clientWidth, height: holder.clientHeight })) cell.pin = { live: C.atRealTime(range, chart.getDataList().length), right: chart.getOffsetRightDistance?.() };
     });
     box.addEventListener('pointerdown', () => activate(i), true);
-    // The chart menu (filter 'menu'): a right click, or a finger held still for a moment
+    // The chart menu (filter 'menu'): a right click, or a finger held still for a while — longer than the
+    // press that shows the crosshair (touch.js, TOUCH_RULES.menu), so that reading the values does not open it
+    let pressAt = null;
     holder.addEventListener('contextmenu', (e) => {
+      // A finger is down: the browser's own long-press menu is not ours, the timer below decides
+      if (pressAt || e.pointerType === 'touch') return e.preventDefault();
       // Whole pixels, as the engine's own mouse events have them
       if (chartMenu(cell, Math.floor(e.clientX), Math.floor(e.clientY))) e.preventDefault();
     });
-    let pressAt = null;
     holder.addEventListener('pointerdown', (e) => {
       clearTimeout(cell.press);
       pressAt = e.pointerType === 'touch' && e.isPrimary !== false ? { x: e.clientX, y: e.clientY } : null;
-      if (pressAt) cell.press = setTimeout(() => chartMenu(cell, pressAt.x, pressAt.y), 600);
+      if (pressAt)
+        cell.press = setTimeout(() => {
+          const at = pressAt;
+          pressAt = null;
+          if (at && !cell.panes?.active()) {
+            if (!cell.tool) pressDrawing(cell, at.x, at.y);
+            chartMenu(cell, at.x, at.y);
+          }
+        }, TC.TOUCH_RULES.menu);
     });
     holder.addEventListener('pointermove', (e) => {
-      if (pressAt && Math.hypot(e.clientX - pressAt.x, e.clientY - pressAt.y) > 8) clearTimeout(cell.press);
+      if (pressAt && Math.hypot(e.clientX - pressAt.x, e.clientY - pressAt.y) > TC.TOUCH_RULES.slop) clearTimeout(cell.press);
     });
-    for (const type of ['pointerup', 'pointercancel', 'pointerleave']) holder.addEventListener(type, () => clearTimeout(cell.press));
+    for (const type of ['pointerup', 'pointercancel', 'pointerleave'])
+      holder.addEventListener(type, () => {
+        clearTimeout(cell.press);
+        pressAt = null;
+      });
     head.addEventListener('click', () => {
       activate(i);
       openSearch(head);
@@ -1283,15 +2671,16 @@ export async function createFireChart(root, opts = {}) {
       if (!name) return;
       const idx = cell.st.inds.findIndex((x) => x.n === name && Boolean(x.main) === (d.paneId === 'candle_pane'));
       if (idx < 0) return;
-      if (d.feature?.id === 'close') {
-        cell.st.inds.splice(idx, 1);
-        chart.removeIndicator({ paneId: d.paneId, name });
+      if (d.feature?.id === 'close') removeInd(cell, cell.st.inds[idx]);
+      else if (d.feature?.id === 'gear') openIndSettings(cell, cell.st.inds[idx]);
+      else if (d.feature?.id === 'eye') setHidden(cell, cell.st.inds[idx], cell.st.inds[idx].h !== 1);
+      else if (d.feature?.id === 'eyes') setAllHidden(cell, !cell.st.inds.every((x) => x.h === 1));
+      else if (d.feature?.id === 'fold') {
+        if (cell.st.fold === 1) delete cell.st.fold;
+        else cell.st.fold = 1;
         save();
-      } else if (d.feature?.id === 'gear') {
-        // An indicator of a feature module may have a settings window of its own (ctx.indicators.register({ settings }))
-        const own = moreIndicators.get(name)?.settings;
-        if (typeof own === 'function') own(cell, cell.st.inds[idx]);
-        else openIndicators(indBtn, name);
+        // The legends are drawn from cell.st on every frame: one repaint shows the change
+        chart.resize?.();
       } else {
         // An icon a feature module added to the legend (ctx.indicators.legendButton)
         const own = legendButtons.find((b) => `x-${b.id}` === d.feature?.id);
@@ -1352,7 +2741,11 @@ export async function createFireChart(root, opts = {}) {
     return true;
   }
 
-  async function loadCell(cell) {
+  // keepScale — the same chart loaded anew (a hole in the bars after a refresh,
+  // live prices after a hidden page): a price range set by hand, the width of the
+  // candles and the place in the history come back once the bars are in (afterInit)
+  async function loadCell(cell, { keepScale = false } = {}) {
+    cell.scaleKeep = keepScale ? { ref: cell.st.ref, tf: cell.st.tf, view: CV.takeView(cell.chart) } : null;
     const my = ++cell.gen;
     clearInterval(cell.timer);
     cell.feed = null;
@@ -1397,7 +2790,7 @@ export async function createFireChart(root, opts = {}) {
     }
     cell.chart.setTimezone(C.isDaily(cell.st.tf) ? 'UTC' : Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
     applyLook(cell);
-    cell.chart.setSymbol({ ticker: info.label || cell.st.ref, pricePrecision: C.precisionOf(first.bars[first.bars.length - 1]?.close), volumePrecision: 0 });
+    cell.chart.setSymbol({ ticker: info.label || cell.st.ref, pricePrecision: C.symbolPrecision(info, first.bars[first.bars.length - 1]?.close), volumePrecision: 0 });
     cell.chart.setPeriod(C.periodOf(cell.st.tf));
     applyIndicators(cell);
     cell.chart.setDataLoader(loaderOf(cell, my, first));
@@ -1417,13 +2810,55 @@ export async function createFireChart(root, opts = {}) {
     return `${p.n} ${UNIT_WORDS[p.unit]}`;
   };
 
+  // Where a view is remembered: the tab and the place of the chart in it; what it fits: the symbol, interval,
+  // kind, scale and the layout of the tab (another layout — another size of the chart: its own candle width)
+  const viewSlot = (cell) => `${cell.tabId}:${cell.i}`;
+  const viewSig = (cell) => [cell.st.ref, cell.st.tf, cell.st.type, scaleOf(cell), cell.layout].join('|');
+  const tabNo = (cell) => state.tabs.findIndex((t) => t.id === cell.tabId);
+  // The view of this chart: by the tab id; a page loaded again whose default tabs were never
+  // saved has new ids — then by the place of the tab and the chart. Only with the same signature
+  function viewFor(cell) {
+    const sig = viewSig(cell);
+    const own = views.get(viewSlot(cell));
+    if (own) return own.sig === sig ? own : null;
+    const n = tabNo(cell);
+    for (const [k, x] of views) if (x.n === n && x.sig === sig && k.endsWith(`:${cell.i}`)) return x;
+    return null;
+  }
+  // The charts on screen write their views down: before they are disposed, when the page is hidden or closed
+  function noteViews() {
+    if (EMB) return;
+    for (const c of cells) {
+      // A chart whose first bars have not come yet keeps the view remembered before
+      const v = c.viewSet && !ownAxis(c) ? CV.takeView(c.chart) : null;
+      if (!v) continue;
+      // The latest goes last: the oldest views go first when there are too many
+      views.delete(viewSlot(c));
+      views.set(viewSlot(c), { sig: viewSig(c), n: tabNo(c), v });
+    }
+    while (views.size > CV.VIEW_LIMITS.views) views.delete(views.keys().next().value);
+    if (!viewKey) return;
+    try {
+      if (views.size) globalThis.sessionStorage?.setItem(viewKey, JSON.stringify(Object.fromEntries(views)));
+      else globalThis.sessionStorage?.removeItem(viewKey);
+    } catch {
+      // storage closed or full: the views live in memory until the page is closed
+    }
+  }
+  const onViewHide = () => {
+    if (document.visibilityState === 'hidden') noteViews();
+  };
   function buildGrid() {
+    noteViews();
     for (const c of cells) {
       emit('cell:dispose', c);
       clearInterval(c.timer);
       clearTimeout(c.press);
       c.gen++;
       c.scroll?.off();
+      c.touch?.off();
+      c.panes?.off();
+      c.wheel?.off();
       K.dispose(c.holder);
     }
     cells = [];
@@ -1450,7 +2885,10 @@ export async function createFireChart(root, opts = {}) {
     emit('cell:active', cells[i]);
   }
   const resizeWatch = new ResizeObserver((entries) => {
-    if (entries?.some((e) => e.target === topBar)) fitTop();
+    if (entries?.some((e) => e.target === topBar)) {
+      fitTop();
+      fitDock();
+    }
     if (entries && !entries.some((e) => e.target === grid)) return;
     // A hidden grid (a collapsed card, a parent with display: none) has no room:
     // the engine lays the candles out on a zero width and loses its place in the
@@ -1469,11 +2907,18 @@ export async function createFireChart(root, opts = {}) {
         c.chart.scrollToRealTime?.();
       });
     });
+    // The bottom bar: "Go to latest" as an icon on a narrow bar — before the modules fit their controls (resize)
+    if (!EMB) liveBtn.classList.toggle('fc-compact', C.latestIcon(bottom.clientWidth));
+    // A chart that became narrow (a phone turned, a panel opened) or wide again: the candle legend follows
+    cells.forEach((c) => {
+      if (c.compact !== undefined && compactLook(c) !== c.compact) applyLook(c);
+    });
     // Embedded: the legends of indicators come and go with the height of the chart
     if (EMB && legendsNow() !== embedLegends) {
       embedLegends = legendsNow();
-      cells.forEach((c) => c.chart.setStyles(themeStyles(c.st.type)));
+      cells.forEach((c) => c.chart.setStyles(themeStyles(c.st.type, Boolean(c.compact))));
     }
+    for (const c of cells) if (c.drawn?.size) placeScreen(c);
     emit('resize');
   });
   resizeWatch.observe(grid);
@@ -1482,7 +2927,7 @@ export async function createFireChart(root, opts = {}) {
   // ---------------------------------------------------------------- tabs
   // A tab of many charts is named by its first symbols: 'AAA · BBB · CCC +13'
   const tabLabel = (t) => {
-    const names = [...new Set(t.cells.map((c) => shortRef(c.ref)))];
+    const names = [...new Set(t.cells.map((c) => tabNames.get(c.ref) || shortRef(c.ref)))];
     return t.name || (names.length > 4 ? `${names.slice(0, 3).join(' · ')} +${names.length - 3}` : names.join(' · '));
   };
   function renderTabs() {
@@ -1554,16 +2999,41 @@ export async function createFireChart(root, opts = {}) {
       else if (tabBox.right > strip.right) list.scrollLeft = (list.scrollLeft || 0) + (tabBox.right - strip.right);
     }
   }
-  // Where the state is kept — and a warning when the account did not take it
+  // Where the state is kept, in calm words; it changes only when the place
+  // changes, not on every save. Each line is true at the moment it is shown:
+  // the state is in the browser storage before it is sent anywhere.
+  function statusLine() {
+    const acc = me && sync?.save;
+    if (acc && !syncIssue) return { text: T('Saved to your account') };
+    if (localIssue) {
+      return acc
+        ? { bad: true, short: T('Not saved'), text: T('Not saved: no connection to your account, and this browser does not keep data'), hint: T('Do not close the tab: the changes will be sent to your account when the connection is back') }
+        : { bad: true, short: T('Not saved'), text: T('Not saved: this browser does not keep data'), hint: T('Private mode or full storage. The changes stay until the tab is closed') };
+    }
+    if (acc && syncIssue === 'login') {
+      return opts.loginUrl
+        ? { wait: true, text: T('Saved in this browser.'), title: T('Saved in this browser. Sign in again to save to your account'), short: T('In this browser'), link: [T('Sign in again to save to your account'), T('Sign in again')] }
+        : { wait: true, short: T('Sign in again'), text: T('Saved in this browser. Sign in again to save to your account') };
+    }
+    if (acc && syncIssue === 'stale') return { bad: true, short: T('Newer in your account'), text: T('Your account has a newer version — reload the page'), hint: T('The layout was changed on another device. This tab no longer saves to your account: after a reload the version from your account opens, and the changes made here are gone') };
+    if (acc && syncIssue === 'size') return { bad: true, short: T('Only in this browser'), text: T('Saved only in this browser: the layout is too large for your account'), hint: T('Remove some drawings or indicators — then it goes to your account') };
+    if (acc) return { wait: true, short: T('Saved, waiting for connection'), text: T('Saved in this browser, goes to your account once online'), title: T('Saved in this browser. It will be sent to your account when the connection is back — you can close the tab') };
+    return { text: T('Saved in this browser'), link: [T('Sign in to keep it'), T('Sign in')] };
+  }
   function renderStatus() {
     const status = tabsBar.querySelector('.fc-status');
     if (!status) return;
-    status.classList.toggle('fc-status-bad', me && Boolean(syncIssue));
-    status.innerHTML = !me
-      ? `<span>${esc(T('Saved in this browser'))}</span>${opts.loginUrl ? ` <a href="${esc(typeof opts.loginUrl === 'function' ? opts.loginUrl() : opts.loginUrl)}">${esc(T('Sign in'))}</a>` : ''}`
-      : `<span>${esc(syncIssue === 'size' ? T('Not saved to your account: the layout is too large. Remove some drawings or indicators') : syncIssue ? T('Not saved to your account yet: no connection') : T('Saved to your account'))}</span>`;
+    const line = statusLine();
+    status.classList.toggle('fc-status-bad', Boolean(line.bad));
+    status.classList.toggle('fc-status-wait', Boolean(line.wait));
+    // Narrow screens (≤640 px) show the short words: the tabs need the room,
+    // and a hint cannot be opened by touch — the short line is true by itself
+    const two = (full, short) => `<span class="fc-st-l">${esc(full)}</span>${short ? `<span class="fc-st-s">${esc(short)}</span>` : ''}`;
+    const login = line.link && opts.loginUrl ? ` <a href="${esc(typeof opts.loginUrl === 'function' ? opts.loginUrl() : opts.loginUrl)}">${two(...line.link)}</a>` : '';
+    const html = `${two(line.text, line.short)}${login}`;
+    if (status.innerHTML !== html) status.innerHTML = html;
     // The line is cut where the tabs need the room: the whole text is in the hint
-    status.title = me && syncIssue ? status.textContent : '';
+    status.title = line.title || (line.hint ? `${line.text}. ${line.hint}` : line.bad || line.wait ? line.text : '');
   }
 
   // ---------------------------------------------------------------- top bar
@@ -1575,6 +3045,9 @@ export async function createFireChart(root, opts = {}) {
   const undoBtn = btn('fc-ib fc-tb', P.undo, T('Undo'));
   const redoBtn = btn('fc-ib fc-tb', P.redo, T('Back'));
   const fullBtn = btn('fc-ib fc-tb', P.full, T('Full screen'));
+  // The second full screen: the terminal over the whole page of the browser tab, without the site around it
+  const winBtn = btn('fc-ib fc-tb', P.window, T('Fill the browser window'));
+  winBtn.setAttribute('aria-pressed', 'false');
   const pageLink = el('a', 'fc-tb fc-page');
   const sep = () => el('span', 'fc-sep');
   const topGrow = el('span', 'fc-grow');
@@ -1598,7 +3071,7 @@ export async function createFireChart(root, opts = {}) {
       drawBtn.setAttribute('aria-pressed', open ? 'true' : 'false');
       if (!open) setTool(null);
     });
-  } else topBar.append(symBtn, sep(), tfBox, sep(), typeBtn, indBtn, layBtn, sep(), undoBtn, redoBtn, topGrow, pageLink, moreBtn, fullBtn);
+  } else topBar.append(symBtn, sep(), tfBox, sep(), typeBtn, indBtn, layBtn, sep(), undoBtn, redoBtn, topGrow, pageLink, moreBtn, winBtn, fullBtn);
 
   // The top bar never scrolls. What does not fit gives way by importance:
   // first the text labels go (the icon and its tooltip stay), then the buttons
@@ -1613,6 +3086,8 @@ export async function createFireChart(root, opts = {}) {
     [zoomInBtn, { keep: 880 }],
     [zoomOutBtn, { keep: 880 }],
     [fullBtn, { keep: 850 }],
+    // Between "Share" (30) and "Snapshot" (25)… above them both: it gives way after the buttons of modules that are seldom used
+    [winBtn, { keep: 31 }],
     [undoBtn, { keep: 800 }],
     [redoBtn, { keep: 800 }],
     [typeBtn, { keep: 750 }],
@@ -1680,22 +3155,49 @@ export async function createFireChart(root, opts = {}) {
     })
   );
 
+  // The user's favourite intervals for the row of a chart (IV.tfRow): the symbol's own, added, taken out
+  const tfFavs = (cell) => ({ own: cell?.info?.tfs || [], added: state.opts.tfs || [], removed: state.opts.tfx || [] });
+  /** The star of an interval pressed (either menu): into the row or out of it, kept in state.opts. */
+  function toggleTfFav(cell, tf) {
+    const next = IV.toggleRow(tf, tfFavs(cell), C.LIMITS.favTfs);
+    if (next.added.length) state.opts.tfs = next.added;
+    else delete state.opts.tfs;
+    if (next.removed.length) state.opts.tfx = next.removed;
+    else delete state.opts.tfx;
+    save();
+    syncTop();
+  }
+  // Whether the star of an interval can add it: the list of added ones has room (taking one out always can)
+  const tfCanAdd = (cell, tf) => IV.inRow(tf, tfFavs(cell)) || (!IV.tfSeconds(tf) && tfFavs(cell).own.includes(tf)) || (state.opts.tfs || []).length < C.LIMITS.favTfs;
+  const TF_STAR = '<path d="M10 3l2.200 4.500 4.900.700-3.550 3.450.850 4.850L10 14.200 5.600 16.500l.850-4.850L2.900 8.200l4.900-.700z"/>';
+  // The star next to an interval in a menu; `after` — redraw the menu
+  function tfStar(cell, tf, after) {
+    const on = IV.inRow(tf, tfFavs(cell));
+    const b = btn(`fc-tf-star${on ? ' on' : ''}`, svg(TF_STAR), on ? T('Remove from the top bar') : T('Add to the top bar'));
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    b.disabled = !tfCanAdd(cell, tf);
+    b.addEventListener('click', (e) => {
+      e.stopPropagation?.();
+      toggleTfFav(cell, tf);
+      after?.();
+    });
+    return b;
+  }
   function syncTop() {
     const cell = active();
     if (!cell) return;
     const info = cell.info;
-    symBtn.innerHTML = `${P.search}<b>${esc(info?.sym || shortRef(cell.st.ref))}</b><span>${esc(info && info.name !== info.sym ? info.name : '')}</span>`;
+    const symText = info?.sym || shortRef(cell.st.ref);
+    const symName = info && info.name !== info.sym ? info.name : '';
+    // A long symbol (an expression) is cut with an ellipsis in the fixed-width field; the whole one is in
+    // the tooltip of the text (the field's own title stays "Symbol search": the toolbar knows buttons by it)
+    const whole = esc(`${symText}${symName ? ` — ${symName}` : ''}`);
+    symBtn.innerHTML = `${P.search}<b title="${whole}">${esc(symText)}</b><span title="${whole}">${esc(symName)}</span>`;
     tfBox.textContent = '';
-    // The row: the intervals of the symbol (seconds stay in the menu), the user's
-    // favourite custom ones this symbol can show, and the current one if it is neither
-    const tfs = (info?.tfs || [cell.st.tf]).filter((tf) => !IV.tfSeconds(tf));
-    // The symbol's own intervals keep the order the datafeed gave; the others stand among them by length
-    const extra = (state.opts.tfs || []).filter((tf) => !info?.tfs?.length || IV.planOf(tf, info.tfs));
-    for (const tf of [...extra, cell.st.tf]) {
-      if (tfs.includes(tf)) continue;
-      const at = tfs.findIndex((x) => IV.tfMs(x) > IV.tfMs(tf));
-      tfs.splice(at < 0 ? tfs.length : at, 0, tf);
-    }
+    // The row: the intervals of the symbol (seconds stay in the menu) and the user's favourites
+    // (the star in both interval menus: added ones this symbol can show, ready-made ones taken
+    // out), by length; the current one while it is chosen — IV.tfRow
+    const tfs = IV.tfRow({ ...tfFavs(cell), current: cell.st.tf });
     for (const tf of tfs) {
       const b = btn(`fc-tf${tf === cell.st.tf ? ' on' : ''}`, esc(tfShort(tf)), tfTitle(tf));
       // The chosen interval is told to assistive technology (and to automated checks), not by color alone
@@ -1703,24 +3205,32 @@ export async function createFireChart(root, opts = {}) {
       b.addEventListener('click', () => setTf(cell, tf));
       tfBox.appendChild(b);
     }
-    // The same intervals as a drop-down: the form the row takes on a narrow bar (fitTop)
+    // The same intervals as a drop-down: the form the row takes on a narrow bar (fitTop). It lists
+    // the symbol's own intervals too, the ones taken out of the row among them: the star brings them back
     const tfDrop = btn('fc-tf fc-tf-drop on', `${esc(tfShort(cell.st.tf))}${CARET}`, T('Interval'));
     tfDrop.addEventListener('click', () =>
-      openPop(tfDrop, 'fc-menu', (p) => {
-        for (const tf of tfs) {
-          const b = btn(`fc-mi${tf === cell.st.tf ? ' on' : ''}`, esc(tfTitle(tf)));
-          b.addEventListener('click', () => {
+      openPop(tfDrop, 'fc-menu fc-tf-menu', (p) => {
+        const fill = () => {
+          p.textContent = '';
+          const f = tfFavs(cell);
+          for (const tf of IV.tfRow({ ...f, removed: [], current: cell.st.tf })) {
+            const item = el('div', 'fc-tf-it');
+            const b = btn(`fc-mi${tf === cell.st.tf ? ' on' : ''}`, esc(tfTitle(tf)));
+            b.addEventListener('click', () => {
+              closePop();
+              setTf(cell, tf);
+            });
+            item.append(b, tfStar(cell, tf, fill));
+            p.appendChild(item);
+          }
+          const more = btn('fc-mi fc-tf-other', esc(T('More intervals…')));
+          more.addEventListener('click', () => {
             closePop();
-            setTf(cell, tf);
+            openIntervals(tfDrop);
           });
-          p.appendChild(b);
-        }
-        const more = btn('fc-mi fc-tf-other', esc(T('More intervals…')));
-        more.addEventListener('click', () => {
-          closePop();
-          openIntervals(tfDrop);
-        });
-        p.appendChild(more);
+          p.appendChild(more);
+        };
+        fill();
       })
     );
     // Custom and second-based intervals: a menu that arrives on demand (tf-menu.js)
@@ -1784,19 +3294,14 @@ export async function createFireChart(root, opts = {}) {
       short: tfShort,
       title: tfTitle,
       favourites: () => state.opts.tfs || [],
-      max: C.LIMITS.favTfs,
+      inRow: (tf) => IV.inRow(tf, tfFavs(cell)),
+      canAdd: (tf) => tfCanAdd(cell, tf),
+      star: TF_STAR,
       pick: (tf) => {
         closePop();
         setTf(cell, tf);
       },
-      toggle: (tf) => {
-        const list = state.opts.tfs || [];
-        const next = list.includes(tf) ? list.filter((x) => x !== tf) : [...list, tf].slice(-C.LIMITS.favTfs);
-        if (next.length) state.opts.tfs = next;
-        else delete state.opts.tfs;
-        save();
-        syncTop();
-      },
+      toggle: (tf) => toggleTfFav(cell, tf),
     });
   }
   function setTf(cell, raw) {
@@ -1911,7 +3416,31 @@ export async function createFireChart(root, opts = {}) {
     a.click();
     a.remove();
   };
-  const fileBase = (cell) => `${cell.st.ref.replace(':', '-')}-${cell.st.tf}`;
+  // A file name: an expression ('=RU:SBER/VIZ:IMOEX') has characters a file name cannot have
+  const fileBase = (cell) => `${cell.st.ref.replace(':', '-').replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^_+/, '')}-${cell.st.tf}`;
+  // "Fill the browser window" (class fc-winfull): no Fullscreen API — the tabs of the browser stay, the site's
+  // header and the rest of the page are under the terminal. Esc leaves it (when nothing else takes the key)
+  function setWinFull(on) {
+    on = Boolean(on);
+    if (EMB || root.classList.contains('fc-winfull') === on) return;
+    if (on && document.fullscreenElement === root) document.exitFullscreen?.()?.catch?.(() => {});
+    // Left by its own button or Esc while a window was expanded: the window gets its place back too
+    if (!on)
+      for (const [k, w] of wins)
+        if (w._max) {
+          w._max.winfull = true;
+          maxWin(k, w, false);
+        }
+    root.classList.toggle('fc-winfull', on);
+    document.documentElement.classList.toggle('fc-winfull-page', on);
+    const title = on ? T('Leave the browser window') : T('Fill the browser window');
+    winBtn.title = title;
+    winBtn.setAttribute('aria-label', title);
+    winBtn.setAttribute('aria-pressed', String(on));
+    winBtn.classList.toggle('on', on);
+    emit('winfull', on);
+  }
+  winBtn.addEventListener('click', () => setWinFull(!root.classList.contains('fc-winfull')));
   fullBtn.addEventListener('click', () => {
     if (document.fullscreenElement) document.exitFullscreen();
     else if (root.requestFullscreen) root.requestFullscreen().catch(() => root.classList.toggle('fc-full'));
@@ -1920,6 +3449,17 @@ export async function createFireChart(root, opts = {}) {
 
   // ---------------------------------------------------------------- symbol search
   let searchSeq = 0;
+  // The datafeed's popular symbols (optional popularSymbols(), docs/API.md,
+  // "Datafeed"): asked once per page and kept for ten minutes; a failure is not kept
+  let popular = null;
+  const popularList = () => {
+    if (typeof feed.popularSymbols !== 'function') return Promise.resolve([]);
+    if (!popular || Date.now() - popular.at > 600_000) {
+      const at = Date.now();
+      popular = { at, p: Promise.resolve().then(() => feed.popularSymbols()).then((a) => (Array.isArray(a) ? a.filter((it) => it?.ref).slice(0, 20) : []), () => { popular = null; return []; }) };
+    }
+    return popular.p;
+  };
   // `onPick(ref)` — where the chosen symbol goes; without it the active chart
   // opens it. Feature modules reuse the search through ctx.ui.searchSymbol and
   // may add a block of their own to the popup it returns
@@ -1935,29 +3475,45 @@ export async function createFireChart(root, opts = {}) {
       if (typeof onPick === 'function') onPick(ref);
       else setRef(active(), ref);
     };
-    const show = (items, hint) => {
-      res.textContent = '';
+    // `more` — add a block below the shown one (popular, then recent)
+    const show = (items, hint, more) => {
+      if (!more) res.textContent = '';
       if (hint) res.appendChild(el('div', 'fc-hint', esc(hint)));
       for (const it of items) {
+        // A row of the datafeed with only a hint (no ref): a line of text, not a choice
+        if (!it?.ref) {
+          if (typeof it?.hint === 'string' && it.hint) res.appendChild(el('div', 'fc-hint fc-hint-text', esc(it.hint)));
+          continue;
+        }
         const b = btn('fc-ri', `<b>${esc(it.sym || shortRef(it.ref))}</b><span>${esc(it.name || '')}</span><i>${esc(it.tag || '')}</i>`);
         b.setAttribute('role', 'option');
         b.addEventListener('click', () => pick(it.ref));
         res.appendChild(b);
       }
-      if (!items.length && !hint) res.appendChild(el('div', 'fc-hint', esc(T('Nothing found'))));
+      if (!items.some((it) => it?.ref || it?.hint) && !hint && !more) res.appendChild(el('div', 'fc-hint', esc(T('Nothing found'))));
     };
+    // Empty query: the datafeed's popular symbols on top, then the open charts;
+    // without popular ones — the open charts and `defaults`, as before
     const quick = async () => {
-      const refs = [...new Set([...state.tabs.flatMap((t) => t.cells.map((c) => c.ref)), ...defaults])].slice(0, 12);
+      const open = state.tabs.flatMap((t) => t.cells.map((c) => c.ref));
+      const top = await popularList();
+      const inTop = new Set(top.map((it) => it.ref));
+      const refs = [...new Set(top.length ? open : [...open, ...defaults])].filter((r) => !inTop.has(r)).slice(0, 12);
       const infos = await Promise.all(refs.map(symbolInfo));
-      if (!input.value.trim()) show(infos.filter(Boolean).map((i) => ({ ref: i.ref, name: i.name, tag: i.tag || '' })), T('Recent'));
+      if (input.value.trim()) return;
+      const recent = infos.filter(Boolean).map((i) => ({ ref: i.ref, name: i.name, tag: i.tag || '' }));
+      if (!top.length) return show(recent, T('Recent'));
+      show(top, T('Popular'));
+      if (recent.length) show(recent, T('Recent'), true);
     };
     quick();
     let timer = 0;
     input.addEventListener('input', () => {
       clearTimeout(timer);
       const q = input.value.trim();
-      if (!q) return quick();
+      // A search still in flight must not replace the empty-query list
       const my = ++searchSeq;
+      if (!q) return quick();
       timer = setTimeout(async () => {
         try {
           const items = feed.searchSymbols ? await feed.searchSymbols(q) : [];
@@ -1991,6 +3547,95 @@ export async function createFireChart(root, opts = {}) {
   const indsOf = (group) => [...C.INDICATOR_GROUPS[group], ...[...MAIN_INDICATORS, ...SUB_INDICATORS].filter((n) => !IND_GROUP.has(n) && indGroup(n) === group)];
   // What a search looks through: the id, the title in the language of the terminal and in English, other names
   const indHay = (n) => `${indLabel(n)} ${indTitle(n)} ${LOCALES.en.ind[n] || ''} ${pack?.text.alias[n] || ''} ${pack?.text.more[n] || ''}`.toLowerCase();
+  // The parameter fields of an indicator (the Indicators dialog and the settings window), appended to `row`
+  const labelsOf = (inputs) => inputs.map((x, k) => {
+    const same = inputs.filter((y) => y[0] === x[0]).length;
+    return `${packEnv.word(x[0])}${same > 1 ? ` ${inputs.slice(0, k + 1).filter((y) => y[0] === x[0]).length}` : ''}`;
+  });
+  function paramFields(cell, x, row, refresh) {
+    // A module's indicator that builds the fields of its parameters itself (a script of "My indicators": its inputs)
+    const fields = moreIndicators.get(x.n)?.fields;
+    if (typeof fields === 'function') return void guard(() => fields(cell, x, row, refresh), `fields of ${x.n}`);
+    // An item that has the parameters of a new one (RSI 14) shows them, not the engine's three lengths
+    const fresh = C.newParams(x.n);
+    const def = fresh.length && x.p?.length === fresh.length ? fresh : defaultParams(x.n);
+    const own = moreIndicators.get(x.n)?.settings;
+    const inputs = (!own && pack?.inputs[x.n]) || [];
+    const cur = typeof own === 'function' ? [] : def.length ? def.map((d, k) => (Number.isFinite(x.p?.[k]) ? x.p[k] : d)) : (x.p || []).slice();
+    const labels = labelsOf(inputs);
+    if (typeof own === 'function') {
+      const gear = btn('fc-ib', P.gear, T('Settings'));
+      gear.addEventListener('click', () => {
+        closePop();
+        own(cell, x);
+      });
+      row.appendChild(gear);
+    }
+    // "Reset to defaults" is there while some value differs from its default
+    const reset = cur.length && def.length ? btn('fc-ib', P.undo, T('Reset to defaults')) : null;
+    const changed = () => cur.some((v, k) => v !== def[k]);
+    const set = (k, v) => {
+      cur[k] = v;
+      x.p = cur.slice();
+      save();
+      cell.chart.overrideIndicator({ name: x.n, paneId: paneOf(x), calcParams: C.engineParams(x, cur.slice()) });
+      if (reset) reset.hidden = !changed();
+    };
+    cur.forEach((v, k) => {
+      const lim = inputs[k];
+      const kind = lim ? pack.kind(lim) : 'number';
+      const box = el('label', 'fc-il');
+      if (labels[k]) box.title = labels[k];
+      if (IND_GROUP.has(x.n)) box.appendChild(el('span', '', esc(labels[k] || '')));
+      let inp;
+      if (kind === 'choice') {
+        inp = el('select', 'fc-ip fc-ip-wide');
+        lim[1].forEach((text, at) => {
+          const o = el('option', '', esc(packEnv.word(text)));
+          o.value = String(lim[2] + at);
+          inp.appendChild(o);
+        });
+        inp.value = String(v);
+        inp.addEventListener('change', () => set(k, pack.fit(lim, inp.value, def[k])));
+      } else if (kind === 'date') {
+        inp = el('input', 'fc-ip fc-ip-wide');
+        inp.type = 'date';
+        const d = Math.round(v);
+        if (d > 0) inp.value = `${Math.floor(d / 10000)}-${String(Math.floor(d / 100) % 100).padStart(2, '0')}-${String(d % 100).padStart(2, '0')}`;
+        inp.addEventListener('change', () => set(k, pack.fit(lim, inp.value.replace(/-/g, ''), 0)));
+      } else {
+        inp = el('input', 'fc-ip');
+        inp.type = 'number';
+        inp.step = lim && lim[3] ? String(lim[3]) : 'any';
+        if (lim) {
+          inp.min = String(lim[1]);
+          inp.max = String(lim[2]);
+        }
+        inp.value = v;
+        inp.addEventListener('change', () => {
+          const n = Number(inp.value);
+          if (inp.value === '' || !Number.isFinite(n) || (!lim && n <= 0)) return;
+          const next = lim ? pack.fit(lim, n, def[k]) : n;
+          if (lim) inp.value = next;
+          set(k, next);
+        });
+      }
+      inp.setAttribute('aria-label', labels[k] ? `${x.n}: ${labels[k]}` : `${x.n} ${k + 1}`);
+      box.appendChild(inp);
+      row.appendChild(box);
+    });
+    if (reset) {
+      reset.hidden = !changed();
+      reset.addEventListener('click', () => {
+        // An item with the parameters of a new one (RSI 14) goes back to them; `p: []` would mean the engine's three lengths
+        x.p = def === fresh ? fresh.slice() : [];
+        save();
+        cell.chart.overrideIndicator({ name: x.n, paneId: paneOf(x), calcParams: C.engineParams(x, def.slice()) });
+        refresh();
+      });
+      row.appendChild(reset);
+    }
+  }
   function openIndicators(anchor, focusName = '') {
     const cell = active();
     let view = focusName ? 'chart' : 'all';
@@ -2055,17 +3700,14 @@ export async function createFireChart(root, opts = {}) {
         const main = isMain(n);
         if (!indKnown(n) || cell.st.inds.some((x) => x.n === n && x.main === main)) return undefined;
         if (cell.st.inds.length >= C.LIMITS.inds) return describe('', T('A chart holds up to {n} indicators: remove one to add another').replace('{n}', C.LIMITS.inds));
-        cell.st.inds.push({ n, p: [], main });
+        // RSI and %R start as one line of 14 (C.NEW_PARAMS); the rest — with the indicator's own defaults
+        cell.st.inds.push({ n, p: C.newParams(n), main });
         remember('recent', [n, ...memo().recent.filter((x) => x !== n)]);
         applyIndicators(cell);
         return render();
       };
 
       // ------------------------------------------------------------ what is on the chart: parameters, removal
-      const labelsOf = (inputs) => inputs.map((x, k) => {
-        const same = inputs.filter((y) => y[0] === x[0]).length;
-        return `${packEnv.word(x[0])}${same > 1 ? ` ${inputs.slice(0, k + 1).filter((y) => y[0] === x[0]).length}` : ''}`;
-      });
       const renderOn = () => {
         onBox.textContent = '';
         onBox.hidden = !(view === 'all' || view === 'chart');
@@ -2076,89 +3718,43 @@ export async function createFireChart(root, opts = {}) {
         }
         // Parameters of a pack indicator are known when the pack is: its rows come with it
         if (!pack && cell.st.inds.some((x) => packNames.has(x.n))) loadPack().then(() => pop === p && pack && renderOn());
-        onBox.appendChild(el('div', 'fc-hint', esc(T('On this chart'))));
+        // The heading: "Hide all" / "Show all" with two indicators or more, and the switches of feature
+        // modules for the whole chart (event 'indicators:on' — the values on the price scale)
+        const onHead = el('div', 'fc-ion-h');
+        onHead.appendChild(el('div', 'fc-hint', esc(T('On this chart'))));
+        if (cell.st.inds.length > 1) {
+          const none = cell.st.inds.every((x) => x.h === 1);
+          const all = btn('fc-tb fc-ion-all', `${none ? P.hide : P.eye}<span>${esc(none ? T('Show all') : T('Hide all'))}</span>`, none ? T('Show all indicators') : T('Hide all indicators'));
+          all.addEventListener('click', () => {
+            setAllHidden(cell, !none);
+            renderOn();
+          });
+          onHead.appendChild(all);
+        }
+        emit('indicators:on', onHead, cell);
+        onBox.appendChild(onHead);
         // In the common list the section must not push the indicators to add out of sight: the ones added last, the rest by a link
         const from = view === 'all' ? Math.max(0, cell.st.inds.length - IND_ON_SHOWN) : 0;
         cell.st.inds.forEach((x, i) => {
           if (i < from) return;
           const row = el('div', `fc-ia${x.n === focusName ? ' focus' : ''}`);
           row.appendChild(el('b', '', esc(indLabel(x.n))));
-          const def = defaultParams(x.n);
-          const own = moreIndicators.get(x.n)?.settings;
-          const inputs = (!own && pack?.inputs[x.n]) || [];
-          const cur = typeof own === 'function' ? [] : def.length ? def.map((d, k) => (Number.isFinite(x.p?.[k]) ? x.p[k] : d)) : (x.p || []).slice();
-          const labels = labelsOf(inputs);
-          if (typeof own === 'function') {
-            const gear = btn('fc-ib', P.gear, T('Settings'));
-            gear.addEventListener('click', () => {
-              closePop();
-              own(cell, x);
-            });
-            row.appendChild(gear);
-          }
-          // "Reset to defaults" is there while some value differs from its default
-          const reset = cur.length && def.length ? btn('fc-ib', P.undo, T('Reset to defaults')) : null;
-          const changed = () => cur.some((v, k) => v !== def[k]);
-          const set = (k, v) => {
-            cur[k] = v;
-            x.p = cur.slice();
-            save();
-            cell.chart.overrideIndicator({ name: x.n, paneId: paneOf(x), calcParams: cur.slice() });
-            if (reset) reset.hidden = !changed();
-          };
-          cur.forEach((v, k) => {
-            const lim = inputs[k];
-            const kind = lim ? pack.kind(lim) : 'number';
-            const box = el('label', 'fc-il');
-            if (labels[k]) box.title = labels[k];
-            if (IND_GROUP.has(x.n)) box.appendChild(el('span', '', esc(labels[k] || '')));
-            let inp;
-            if (kind === 'choice') {
-              inp = el('select', 'fc-ip fc-ip-wide');
-              lim[1].forEach((text, at) => {
-                const o = el('option', '', esc(packEnv.word(text)));
-                o.value = String(lim[2] + at);
-                inp.appendChild(o);
-              });
-              inp.value = String(v);
-              inp.addEventListener('change', () => set(k, pack.fit(lim, inp.value, def[k])));
-            } else if (kind === 'date') {
-              inp = el('input', 'fc-ip fc-ip-wide');
-              inp.type = 'date';
-              const d = Math.round(v);
-              if (d > 0) inp.value = `${Math.floor(d / 10000)}-${String(Math.floor(d / 100) % 100).padStart(2, '0')}-${String(d % 100).padStart(2, '0')}`;
-              inp.addEventListener('change', () => set(k, pack.fit(lim, inp.value.replace(/-/g, ''), 0)));
-            } else {
-              inp = el('input', 'fc-ip');
-              inp.type = 'number';
-              inp.step = lim && lim[3] ? String(lim[3]) : 'any';
-              if (lim) {
-                inp.min = String(lim[1]);
-                inp.max = String(lim[2]);
-              }
-              inp.value = v;
-              inp.addEventListener('change', () => {
-                const n = Number(inp.value);
-                if (inp.value === '' || !Number.isFinite(n) || (!lim && n <= 0)) return;
-                const next = lim ? pack.fit(lim, n, def[k]) : n;
-                if (lim) inp.value = next;
-                set(k, next);
-              });
-            }
-            inp.setAttribute('aria-label', labels[k] ? `${x.n}: ${labels[k]}` : `${x.n} ${k + 1}`);
-            box.appendChild(inp);
-            row.appendChild(box);
+          paramFields(cell, x, row, renderOn);
+          // The settings window: the look of the lines, and the parameters again
+          const look = btn('fc-ib', P.style, T('Style and settings'));
+          look.addEventListener('click', () => {
+            closePop();
+            openIndSettings(cell, x);
           });
-          if (reset) {
-            reset.hidden = !changed();
-            reset.addEventListener('click', () => {
-              x.p = [];
-              save();
-              cell.chart.overrideIndicator({ name: x.n, paneId: paneOf(x), calcParams: def.slice() });
-              renderOn();
-            });
-            row.appendChild(reset);
-          }
+          row.appendChild(look);
+          // Hide without removing (the eye in the legend does the same)
+          const eye = btn(`fc-ib${x.h === 1 ? ' on' : ''}`, x.h === 1 ? P.hide : P.eye, x.h === 1 ? T('Show') : T('Hide'));
+          eye.setAttribute('aria-pressed', String(x.h === 1));
+          eye.addEventListener('click', () => {
+            setHidden(cell, x, x.h !== 1);
+            renderOn();
+          });
+          row.appendChild(eye);
           const del = btn('fc-ib', P.trash, T('Remove'));
           del.addEventListener('click', () => {
             cell.st.inds.splice(i, 1);
@@ -2316,6 +3912,71 @@ export async function createFireChart(root, opts = {}) {
 
   // ---------------------------------------------------------------- drawing tools
   const toolBtns = new Map();
+  // The bar of favourite tools floats over the bottom left corner of the charts, above the time
+  // axis (FAV_HOME); the user drags it anywhere over the charts by its grip (not over the tools
+  // column or a side panel), the place is kept in state.tl.pos (shares of the room, C.barPos).
+  // A double click on the grip or "Back to the corner" of the star menu takes the place off
+  const favBar = el('div', 'fc-favbar');
+  favBar.hidden = true;
+  body.appendChild(favBar);
+  let favPos = null;
+  // The corner of a bar that was not moved: px from the left edge of the charts and from their
+  // bottom edge (the time axis of the bottom chart and a gap stay free)
+  const FAV_HOME = { left: 8, bottom: 34 };
+  // The charts inside the terminal body, where the bar is positioned
+  const chartsBox = () => {
+    const b = body.getBoundingClientRect();
+    const g = grid.getBoundingClientRect();
+    return { l: g.left - b.left, t: g.top - b.top, w: g.width, h: g.height };
+  };
+  // left = x·width of the charts and translate(−x·100%) of the bar itself: the bar never leaves
+  // the charts; when they change size (window, side panel, tools column) it is placed again
+  function placeFavBar(pos) {
+    favPos = pos || null;
+    const g = chartsBox();
+    if (!pos) {
+      favBar.style.left = `${Math.round(g.l + FAV_HOME.left)}px`;
+      favBar.style.top = `${Math.round(g.t + Math.max(0, g.h - FAV_HOME.bottom))}px`;
+      favBar.style.transform = 'translateY(-100%)';
+      return;
+    }
+    const [x, y] = pos;
+    favBar.style.left = `${Math.round(g.l + x * g.w)}px`;
+    favBar.style.top = `${Math.round(g.t + y * g.h)}px`;
+    favBar.style.transform = `translate(${-x * 100}%, ${-y * 100}%)`;
+  }
+  // Back to the bottom left corner: the place is forgotten
+  function homeFavBar() {
+    setToolsPref({ ...toolsPref(), pos: null });
+    renderFavBar();
+  }
+  const favWatch = typeof ResizeObserver === 'function' ? new ResizeObserver(() => !favBar.hidden && placeFavBar(favPos)) : null;
+  favWatch?.observe(grid);
+  function dragFavBar(e) {
+    if (e.button) return;
+    e.preventDefault();
+    const area = grid.getBoundingClientRect();
+    const bar = favBar.getBoundingClientRect();
+    const room = { w: Math.max(0, area.width - bar.width), h: Math.max(0, area.height - bar.height) };
+    const at = { x: bar.left - area.left, y: bar.top - area.top, cx: e.clientX, cy: e.clientY };
+    const share = (v, max) => (max > 0 ? Math.min(1, Math.max(0, v / max)) : 0);
+    let pos = null;
+    const move = (m) => {
+      pos = [share(at.x + m.clientX - at.cx, room.w), share(at.y + m.clientY - at.cy, room.h)];
+      placeFavBar(pos);
+    };
+    const up = () => {
+      document.removeEventListener('pointermove', move);
+      document.removeEventListener('pointerup', up);
+      document.removeEventListener('pointercancel', up);
+      favBar.classList.remove('fc-moving');
+      if (pos) setToolsPref({ ...toolsPref(), pos: C.barPos(pos) });
+    };
+    favBar.classList.add('fc-moving');
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+    document.addEventListener('pointercancel', up);
+  }
   let curTool = null;
   function startTool(cell, name) {
     let extendData;
@@ -2325,7 +3986,10 @@ export async function createFireChart(root, opts = {}) {
       extendData = v.trim().slice(0, C.LIMITS.text);
     }
     cell.tool = name;
-    cell.chart.createOverlay({ name, groupId: DRAW_GROUP, mode: overlayMode(), extendData, visible: true, lock: false, ...overlayEvents(cell) });
+    // The tool's default look ("Save as default") is there while the drawing is being put
+    const def = state.dt?.[name];
+    const look = def ? (({ c, ...st }) => styleFor(c || '', Object.keys(st).length ? st : null))(def) : null;
+    cell.chart.createOverlay({ name, groupId: DRAW_GROUP, mode: overlayMode(), extendData, visible: true, lock: false, ...(look ? { styles: look } : {}), ...overlayEvents(cell) });
   }
   function cancelDrawing(cell) {
     for (const o of cell.chart.getOverlays({ groupId: DRAW_GROUP })) {
@@ -2339,20 +4003,61 @@ export async function createFireChart(root, opts = {}) {
   function setTool(name) {
     const cell = active();
     curTool = name;
+    const meta = name ? toolMeta(name) : {};
     if (cell) {
       cancelDrawing(cell);
       cell.tool = null;
-      if (name) startTool(cell, name);
+      // A tool of a pack that is not here yet: the pack is fetched, the tool starts when it is set up
+      if (name && meta.load && !meta.loaded) {
+        wantPack(meta).then(() => curTool === name && toolMeta(name).loaded && setTool(name), () => curTool === name && setTool(null));
+      } else if (name) startTool(cell, name);
     }
     syncTools();
   }
+  // Packs of drawing tools (draw-packs.js): asked for once; a failed fetch may be asked again
+  function wantPack(meta) {
+    if (!meta.wait) meta.wait = Promise.resolve().then(() => meta.load()).catch((e) => {
+      meta.wait = null;
+      report(e, 'drawing tools pack');
+      throw e;
+    });
+    return meta.wait;
+  }
+  // Favourite tools and the ones used last (state.tl): the star menu, the bar of favourites
+  const toolsPref = () => state.tl || { fav: [], recent: [] };
+  function setToolsPref(next) {
+    const fav = [...new Set(next.fav)].slice(0, C.LIMITS.toolFav);
+    const recent = [...new Set(next.recent)].slice(0, C.LIMITS.toolRecent);
+    const pos = C.barPos(next.pos);
+    if (fav.length || recent.length) state.tl = { fav, recent, ...(next.bar === 0 ? { bar: 0 } : {}), ...(pos ? { pos } : {}) };
+    else delete state.tl;
+    save();
+  }
+  function noteRecent(name) {
+    const p = toolsPref();
+    if (p.recent[0] === name) return;
+    setToolsPref({ ...p, recent: [name, ...p.recent.filter((n) => n !== name)] });
+    renderFavBar();
+  }
+  function toggleFav(name) {
+    const p = toolsPref();
+    setToolsPref({ ...p, fav: p.fav.includes(name) ? p.fav.filter((n) => n !== name) : [...p.fav, name] });
+    renderFavBar();
+  }
   function syncTools() {
     for (const [key, b] of toolBtns) b.classList.toggle('on', key === 'cursor' ? !curTool : TOOL_GROUPS.find((g) => g.key === key)?.tools.some((t) => t[0] === curTool));
+    for (const b of favBar.children) b.classList.toggle('on', Boolean(curTool) && b.title === T(toolOf(curTool)?.[1] || ''));
     magnetBtn.classList.toggle('on', state.opts.magnet > 0);
     magnetBtn.classList.toggle('strong', state.opts.magnet === 2);
     keepBtn.classList.toggle('on', state.opts.keep);
     lockBtn.classList.toggle('on', state.opts.lock);
     hideBtn.classList.toggle('on', state.opts.hide);
+    const all = allHidden();
+    hideAllBtn.classList.toggle('on', all);
+    hideAllBtn.setAttribute('aria-pressed', String(all));
+    const allTitle = all ? T('Show drawings and indicators') : T('Hide drawings and indicators');
+    hideAllBtn.title = allTitle;
+    hideAllBtn.setAttribute('aria-label', allTitle);
     for (const c of cells) c.scroll?.sync();
   }
   const cursorBtn = btn('fc-ib', P.cursor, T('Cursor'));
@@ -2361,12 +4066,105 @@ export async function createFireChart(root, opts = {}) {
   const keepBtn = btn('fc-ib', P.keep, T('Stay in drawing mode'));
   const lockBtn = btn('fc-ib', P.lock, T('Lock drawings'));
   const hideBtn = btn('fc-ib', P.hide, T('Hide drawings'));
+  const hideAllBtn = btn('fc-ib', P.hideAll, T('Hide drawings and indicators'));
+  hideAllBtn.setAttribute('aria-pressed', 'false');
+  const allHidden = () => Boolean(state.opts.hide) && cells.every((c) => c.st.inds.every((x) => x.h === 1));
   const clearBtn = btn('fc-ib', P.trash, T('Remove all drawings'));
   // Controls of feature modules at the end of the toolbar (slot 'tools')
   const toolsExtra = [];
   let toolsBuilt = false;
   // The toolbar is built after the feature modules are set up and again when
   // one of them adds a tool later (ctx.tools.add)
+  // The left toolbar: the cursor, one button per group that has tools (its face —
+  // the tool used last in the group), favourites and the list of drawings, then the
+  // switches for all drawings. A group opens a menu of its tools, in sections
+  // (`sub`), each with a star; the packs of the group are fetched as it opens
+  // One button for the favourite and recent tools and the list of drawings: the toolbar fits 1280×800 without scrolling
+  const favBtn = btn('fc-ib', P.star, T('Favourite tools'));
+  const starOf = (name) => {
+    const on = toolsPref().fav.includes(name);
+    const star = el('span', `fc-mi-act fc-star${on ? ' on' : ''}`, P.star);
+    star.title = on ? T('Remove from favourites') : T('Add to favourites');
+    star.setAttribute('role', 'button');
+    star.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleFav(name);
+      const now = toolsPref().fav.includes(name);
+      star.classList.toggle('on', now);
+      star.title = now ? T('Remove from favourites') : T('Add to favourites');
+    });
+    return star;
+  };
+  const toolItem = (t, onPick) => {
+    const item = btn(`fc-mi${curTool === t[0] ? ' on' : ''}`, `${t[2]}<span>${esc(T(t[1]))}</span>`);
+    item.appendChild(starOf(t[0]));
+    item.addEventListener('click', () => {
+      closePop();
+      onPick(t);
+    });
+    return item;
+  };
+  function pickTool(t) {
+    const g = TOOL_GROUPS.find((x) => x.tools.includes(t));
+    if (g) lastTool[g.key] = t;
+    setTool(t[0]);
+    renderTools();
+  }
+  favBtn.addEventListener('click', () => openPop(favBtn, 'fc-menu fc-pop-side fc-draw-fav', (p) => {
+    const pref = toolsPref();
+    const block = (title, names) => {
+      const list = names.map(toolOf).filter(Boolean);
+      if (!list.length) return;
+      p.appendChild(el('div', 'fc-hint', esc(title)));
+      for (const t of list) p.appendChild(toolItem(t, pickTool));
+    };
+    block(T('Favourites'), pref.fav);
+    block(T('Recent'), pref.recent);
+    if (!pref.fav.length && !pref.recent.length) p.appendChild(el('div', 'fc-hint', esc(T('Mark tools with a star in their groups'))));
+    const list = btn(`fc-mi${treePanel?.shown ? ' on' : ''}`, `${P.tree}<span>${esc(T('Drawings on this chart'))}</span>`);
+    list.addEventListener('click', () => {
+      closePop();
+      if (treePanel?.shown) treePanel.show(false);
+      else openTree();
+    });
+    p.appendChild(list);
+    if (pref.fav.length) {
+      const bar = btn(`fc-mi${pref.bar === 0 ? '' : ' on'}`, `${P.star}<span>${esc(T('Show the favourites bar'))}</span>`);
+      bar.addEventListener('click', () => {
+        closePop();
+        setToolsPref({ ...toolsPref(), bar: toolsPref().bar === 0 ? 1 : 0 });
+        renderFavBar();
+      });
+      p.appendChild(bar);
+      // A bar that was moved goes back to its corner
+      if (pref.bar !== 0 && pref.pos) {
+        const home = btn('fc-mi', `${P.grip}<span>${esc(T('Back to the bottom left corner'))}</span>`);
+        home.addEventListener('click', () => {
+          closePop();
+          homeFavBar();
+        });
+        p.appendChild(home);
+      }
+    }
+  }));
+  function renderFavBar() {
+    const pref = toolsPref();
+    const list = pref.bar === 0 ? [] : pref.fav.map(toolOf).filter(Boolean);
+    favBar.textContent = '';
+    favBar.hidden = !list.length || Boolean(EMB);
+    if (favBar.hidden) return;
+    const grip = el('span', 'fc-favbar-grip', P.grip);
+    grip.title = T('Drag to move');
+    grip.addEventListener('pointerdown', dragFavBar);
+    grip.addEventListener('dblclick', homeFavBar);
+    favBar.appendChild(grip);
+    placeFavBar(pref.pos);
+    for (const t of list) {
+      const b = btn(`fc-ib${curTool === t[0] ? ' on' : ''}`, t[2], T(t[1]));
+      b.addEventListener('click', () => (curTool === t[0] ? setTool(null) : pickTool(t)));
+      favBar.appendChild(b);
+    }
+  }
   function renderTools() {
     toolsBuilt = true;
     tools.textContent = '';
@@ -2374,36 +4172,35 @@ export async function createFireChart(root, opts = {}) {
     toolBtns.set('cursor', cursorBtn);
     tools.appendChild(cursorBtn);
     for (const g of TOOL_GROUPS) {
+      if (!g.tools.length) continue;
       const first = g.tools[0];
-      const face = lastTool[g.key] || first;
+      const face = (g.tools.includes(lastTool[g.key]) && lastTool[g.key]) || first;
+      const title = GROUP_TITLES[g.key] || T(g.title || g.key);
       const b = btn('fc-ib', face[2], T(face[1]));
       if (g.tools.length > 1) b.classList.add('fc-more');
       toolBtns.set(g.key, b);
-      const choose = (t) => {
-        lastTool[g.key] = t;
-        b.innerHTML = t[2];
-        b.title = T(t[1]);
-        b.setAttribute('aria-label', T(t[1]));
-        setTool(t[0]);
-      };
       b.addEventListener('click', () => {
-        if (g.tools.length === 1) return choose(first);
-        openPop(b, 'fc-menu fc-pop-side', (p) => {
+        if (g.tools.length === 1) return pickTool(first);
+        // The packs of this group come while the user looks at the menu
+        for (const t of g.tools) if (t[3]?.load && !t[3].loaded) wantPack(t[3]).catch(() => {});
+        openPop(b, 'fc-menu fc-pop-side fc-tool-menu', (p) => {
+          p.appendChild(el('div', 'fc-hint fc-tool-group', esc(title)));
+          let sub = '';
           for (const t of g.tools) {
-            const item = btn(`fc-mi${curTool === t[0] ? ' on' : ''}`, `${t[2]}<span>${esc(T(t[1]))}</span>`);
-            item.addEventListener('click', () => {
-              closePop();
-              choose(t);
-            });
-            p.appendChild(item);
+            const own = t[3]?.sub || '';
+            if (own && own !== sub) p.appendChild(el('div', 'fc-hint', esc(T(own))));
+            sub = own;
+            p.appendChild(toolItem(t, pickTool));
           }
         });
       });
       tools.appendChild(b);
     }
+    tools.append(favBtn);
     tools.appendChild(el('span', 'fc-tsep'));
-    tools.append(magnetBtn, keepBtn, lockBtn, hideBtn, clearBtn, ...toolsExtra);
+    tools.append(magnetBtn, keepBtn, lockBtn, hideBtn, hideAllBtn, clearBtn, ...toolsExtra);
     syncTools();
+    renderFavBar();
   }
   const forDrawings = (fn) => cells.forEach((c) => fn(c));
   magnetBtn.addEventListener('click', () => {
@@ -2429,6 +4226,38 @@ export async function createFireChart(root, opts = {}) {
     forDrawings(showDrawings);
     syncTools();
   });
+  // "Hide drawings and indicators" — everything over the candles of the tab at once; the second press brings back
+  // what was there before the first: the drawings hidden or not, the indicators hidden one by one (`h`). What was
+  // hidden before is kept in the state with the hiding (opts.hideAll, C.normHideAll: the tab, the drawings, per
+  // chart a 0/1 per indicator), so a reload, another device or the account bring back exactly the same. A chart
+  // whose indicators changed since (another count) gets all of them shown; another tab — everything shown
+  function hideEverything(hide) {
+    if (hide) {
+      state.opts.hideAll = { t: tab().id, d: state.opts.hide ? 1 : 0, h: cells.map((c) => c.st.inds.map((x) => (x.h === 1 ? 1 : 0))) };
+      state.opts.hide = true;
+    } else {
+      const back = state.opts.hideAll?.t === tab().id ? state.opts.hideAll : null;
+      state.opts.hide = back ? back.d === 1 : false;
+      delete state.opts.hideAll;
+      cells.forEach((c, k) => {
+        const was = back?.h[k]?.length === c.st.inds.length ? back.h[k] : null;
+        c.st.inds.forEach((x, n) => {
+          if (was?.[n] === 1) x.h = 1;
+          else delete x.h;
+        });
+      });
+    }
+    for (const c of cells) {
+      if (hide) for (const x of c.st.inds) x.h = 1;
+      applyIndicators(c);
+    }
+    save();
+    forDrawings(showDrawings);
+    syncTools();
+  }
+  hideAllBtn.addEventListener('click', () => hideEverything(!allHidden()));
+  // An indicator hidden or shown one by one, another tab: the button says what the next press does
+  for (const ev of ['cell:indicators', 'tab:change']) on(ev, () => toolsBuilt && syncTools());
   clearBtn.addEventListener('click', () => {
     const cell = active();
     if (!cell || !(state.draw[cell.st.ref] || []).length) return;
@@ -2444,7 +4273,9 @@ export async function createFireChart(root, opts = {}) {
   // range buttons — features/ranges.js) and before "Go to latest" (slot 'bottom-right')
   const scaleBox = el('div', 'fc-scales');
   // Embedded: an arrow at the corner of the chart, on screen only while the last candle is not
-  const liveBtn = btn(EMB ? 'fc-ib fc-live' : 'fc-tb', EMB ? svg('<path d="M4 5l5 5-5 5M11 5l5 5-5 5"/>') : esc(T('Go to latest')), T('Go to latest'));
+  // On a narrow bar (a phone) the text button keeps only its icon: the bottom bar never scrolls (C.latestIcon)
+  const LATEST_ICON = svg('<path d="M4 5l5 5-5 5M11 5l5 5-5 5"/>');
+  const liveBtn = btn(EMB ? 'fc-ib fc-live' : 'fc-tb fc-latest', EMB ? LATEST_ICON : `${LATEST_ICON}<span>${esc(T('Go to latest'))}</span>`, T('Go to latest'));
   if (EMB) liveBtn.hidden = true;
   const bottomGrow = el('span', 'fc-grow');
   bottom.append(bottomGrow, liveBtn, scaleBox);
@@ -2456,7 +4287,7 @@ export async function createFireChart(root, opts = {}) {
       if (!cell) return;
       cell.st.scale = k;
       save();
-      applyLook(cell);
+      applyLook(cell, { fit: true });
       syncTop();
     });
     scaleBox.appendChild(b);
@@ -2465,7 +4296,7 @@ export async function createFireChart(root, opts = {}) {
 
   // ---------------------------------------------------------------- keyboard
   // Esc — close a popup or drop the tool, Delete — remove the selected drawing,
-  // Ctrl+Z / Ctrl+Y — undo and redo
+  // Ctrl+C / Ctrl+V — copy the selected drawing and paste it, Ctrl+Z / Ctrl+Y — undo and redo
   const onKey = (e) => {
     if (e.key === 'Escape' && pop) return closePop();
     if (e.target.closest?.('input, textarea, select, [contenteditable]')) return;
@@ -2477,8 +4308,22 @@ export async function createFireChart(root, opts = {}) {
     // Feature modules see the key first; preventDefault() takes it away from the shortcuts below
     emit('key', e, cell);
     if (e.defaultPrevented) return;
-    if (e.key === 'Escape') setTool(null);
-    else if ((e.key === 'Delete' || e.key === 'Backspace') && cell.selected) {
+    const ctrl = e.ctrlKey || e.metaKey;
+    const sel = cell.selected ? cell.chart.getOverlays({ id: cell.selected })[0] : null;
+    // Esc: the drawing tool first; without one — the window opened last (the editor, the settings of an indicator)
+    if (e.key === 'Escape') {
+      if (cell.tool) setTool(null);
+      // A window moved into a browser window of its own (popout) is not this page's to close: its own Esc does it
+      else if ([...wins.values()].some((w) => !w._out)) closeWindow([...wins].filter(([, w]) => !w._out).pop()[0]);
+      else if (root.classList.contains('fc-winfull')) setWinFull(false);
+      else setTool(null);
+    } else if (ctrl && e.key.toLowerCase() === 'c' && sel && !String(globalThis.getSelection?.() ?? '')) {
+      e.preventDefault();
+      copyDrawing(cell, sel);
+    } else if (ctrl && e.key.toLowerCase() === 'v' && drawClip) {
+      e.preventDefault();
+      pasteDrawing(cell);
+    } else if ((e.key === 'Delete' || e.key === 'Backspace') && cell.selected) {
       e.preventDefault();
       cell.chart.removeOverlay({ id: cell.selected });
     } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
@@ -2491,9 +4336,18 @@ export async function createFireChart(root, opts = {}) {
   };
   document.addEventListener('keydown', onKey);
   // Theme: colors come from --fc-* CSS variables; repaint when the page theme
-  // changes (class, data-theme or style on <html> or on the container)
-  const repaint = () => {
-    cells.forEach(applyLook);
+  // changes (class, data-theme or style on <html> or on the container). A host
+  // page changes classes on <html> for many other reasons (an idle mark, a
+  // hidden header, a busy flag): only a change of the variables repaints
+  const THEME_VARS = ['--fc-bg', '--fc-text', '--fc-muted', '--fc-line', '--fc-accent', '--fc-up', '--fc-down'];
+  const themeSig = () => THEME_VARS.map((n) => cssVar(n, '')).join('|');
+  let themeWas = themeSig();
+  // force === true — chart.refreshTheme(): the host knows the theme changed (an observer passes its records here)
+  const repaint = (force) => {
+    const sig = themeSig();
+    if (force !== true && sig === themeWas) return;
+    themeWas = sig;
+    cells.forEach((c) => applyLook(c));
     emit('theme');
   };
   const themeWatch = new MutationObserver(repaint);
@@ -2619,7 +4473,7 @@ export async function createFireChart(root, opts = {}) {
     // (series 'price') unless its template says otherwise: with a precision of
     // its own the engine takes the lower one for the price axis, and the axis of
     // a symbol with more digits cannot zoom in — its candles go flat
-    K.registerIndicator(def.template ? { name: ind.name, shortName: ind.name, calcParams: ind.params, series: ind.main ? 'price' : 'normal', ...def.template } : engineIndicator(ind));
+    registerEngineIndicator(def.template ? { name: ind.name, shortName: ind.name, calcParams: ind.params, series: ind.main ? 'price' : 'normal', ...def.template } : engineIndicator(ind));
     moreIndicators.set(ind.name, ind);
     // Registered again (an edited formula): the indicator may have moved between the two lists or become hidden
     for (const names of [MAIN_INDICATORS, SUB_INDICATORS]) {
@@ -2629,17 +4483,119 @@ export async function createFireChart(root, opts = {}) {
     const list = ind.main ? MAIN_INDICATORS : SUB_INDICATORS;
     if (!ind.hidden && !list.includes(ind.name)) list.push(ind.name);
   }
-  function addTool(group, { name, title, icon, text = false, actions } = {}) {
-    if (!C.normDrawing({ n: name, p: [[0, 0]] }) || !icon) throw new Error('fire-charts: a drawing tool needs { name (letters and digits), title, icon }');
+  // A tool's meta: its section in the group menu, its settings (docs/FEATURES.md, "Settings
+  // of a drawing"), the default levels, points tied to the screen
+  const SETTING_KEYS = ['line', 'fill', 'extend', 'text', 'levels', 'font'];
+  const cleanMeta = ({ sub, settings, levels, anchor, ends, bgDefault } = {}) => ({
+    // The tool's own default of the fill (draw-ui.js, fillDefault): 1 — on, 0 — off
+    ...(bgDefault === 0 || bgDefault === 1 ? { bgDefault } : {}),
+    ...(Array.isArray(ends) && ends.length === 2 ? { ends: ends.map((x) => (x ? 1 : 0)) } : {}),
+    ...(typeof sub === 'string' && sub ? { sub } : {}),
+    settings: Array.isArray(settings) ? settings.filter((k) => SETTING_KEYS.includes(k)) : ['line'],
+    ...(Array.isArray(levels) ? { levels: C.normDrawStyle({ lv: levels })?.lv || [] } : {}),
+    ...(anchor === 'screen' ? { anchor } : {}),
+  });
+  const groupOf = (group) => {
     let g = TOOL_GROUPS.find((x) => x.key === group);
     if (!g) TOOL_GROUPS.push((g = { key: String(group), tools: [] }));
-    if (g.tools.some((t) => t[0] === name)) return;
-    g.tools.push([name, title || name, icon]);
+    return g;
+  };
+  function addTool(group, { name, title, icon, text = false, actions, ...more } = {}) {
+    if (!C.normDrawing({ n: name, p: [[0, 0]] }) || !icon) throw new Error('fire-charts: a drawing tool needs { name (letters and digits), title, icon }');
+    const meta = cleanMeta(more);
+    const had = toolOf(name);
+    if (had && !had[3]?.load) return;
+    if (had) {
+      // The tool of a pack declared before its code came: the real one takes its place
+      had[1] = title || had[1];
+      had[2] = icon;
+      had[3] = { ...had[3], ...meta, loaded: true, sub: meta.sub || had[3].sub };
+    } else groupOf(group).tools.push([name, title || name, icon, meta]);
     if (text) TEXT_TOOLS.add(name);
     const own = (Array.isArray(actions) ? actions : []).filter((a) => a && typeof a.onClick === 'function');
     if (own.length) toolActions.set(name, [...own, ...(toolActions.get(name) || [])]);
+    if (meta.settings.includes('text')) decorate(name);
+    if (toolsBuilt) renderTools();
+    // Drawings of this tool that waited for it (a saved layout, a shared chart) go on the charts
+    if (had) for (const cell of cells) if (cell.chart && cell.slots?.some((x) => x.pending?.n === name)) drawFromState(cell);
+  }
+  // A tool of a pack loaded on demand (draw-packs.js): on the toolbar from the start,
+  // its code comes with load() — when the user picks it, opens its group, or a chart
+  // has a drawing of it. The pack's module then adds the tool for real (addTool)
+  function declareTool(group, { name, title, icon, ...more } = {}, load) {
+    if (!C.normDrawing({ n: name, p: [[0, 0]] }) || !icon || typeof load !== 'function' || toolOf(name)) return;
+    groupOf(group).tools.push([name, title || name, icon, { ...cleanMeta(more), load, loaded: false }]);
     if (toolsBuilt) renderTools();
   }
+  // A tool the terminal has already whose template a pack replaces (drawPack `takes`: the
+  // brush of the shapes pack keeps its strokes within limits): picking it from anywhere —
+  // the group, favourites, recent tools — and its saved drawings wait for the pack, as a
+  // tool of the pack itself does, so the old template never draws in its place
+  function takeTool(name, load) {
+    const t = toolOf(name);
+    if (!t || t[3]?.load || typeof load !== 'function') return;
+    t[3] = { ...t[3], load: () => Promise.resolve().then(load).then((x) => {
+      const now = toolOf(name);
+      if (now) now[3] = { ...now[3], loaded: true };
+      // Its drawings that waited (a saved layout, a shared chart) go on the charts, as addTool does
+      for (const cell of cells) if (cell.chart && cell.slots?.some((s) => s.pending?.n === name)) drawFromState(cell);
+      return x;
+    }), loaded: false };
+  }
+  // Text on a drawing (s.tx) for a tool whose template draws none: the template is
+  // registered again under its own name with the text added after its figures.
+  // Needs the engine's getOverlayClass; without it nothing changes.
+  // The same wrap makes every figure of the template take a click for its drawing: the engine's
+  // price line, label and price tag mark theirs `ignoreEvent`, which takes the click but never
+  // selects the drawing (draw-style.js, GRAB); the label's thin stem gets a see-through box for a finger
+  const ENGINE_MUTED = new Map([
+    ['priceLine', null],
+    ['simpleTag', null],
+    ['simpleAnnotation', (c) => DS.hitBox(c.x - 4, c.y - 61, 8, 55)],
+  ]);
+  const TEMPLATE_KEYS = ['totalStep', 'needDefaultPointFigure', 'needDefaultXAxisFigure', 'needDefaultYAxisFigure', 'createXAxisFigures', 'createYAxisFigures', 'performEventPressedMove', 'performEventMoveForDrawing', 'onDrawStart', 'onDrawing', 'onDrawEnd', 'onClick', 'onDoubleClick', 'onRightClick', 'onPressedMoveStart', 'onPressedMoving', 'onPressedMoveEnd', 'onMouseMove', 'onMouseEnter', 'onMouseLeave', 'onRemoved', 'onSelected', 'onDeselected', 'styles', 'modeSensitivity', 'drawingMode'];
+  function decorate(name) {
+    const Cls = typeof K.getOverlayClass === 'function' ? K.getOverlayClass(name) : null;
+    if (!Cls) return;
+    let inst;
+    try {
+      inst = new Cls();
+    } catch {
+      return;
+    }
+    const inner = inst.createPointFigures;
+    if (inner?.fcText) return;
+    const tpl = { name };
+    for (const k of TEMPLATE_KEYS) if (inst[k] !== null && inst[k] !== undefined) tpl[k] = inst[k];
+    const grip = ENGINE_MUTED.get(name);
+    const createPointFigures = function createPointFigures(args) {
+      const c = args?.coordinates || [];
+      const out = [].concat((typeof inner === 'function' ? inner.call(this, args) : []) || []).map((f) => {
+        if (!f?.ignoreEvent) return f;
+        const { ignoreEvent, ...rest } = f;
+        return rest;
+      });
+      if (grip && c.length) out.unshift(grip(c[0]));
+      const look = drawSet(args?.chart, args?.overlay);
+      if (!look?.s?.tx || !c.length) return out;
+      const fig = DS.lineText(c[0], c[1] || { x: c[0].x + 1, y: c[0].y }, look.s, look.color);
+      return fig ? [...out, fig] : out;
+    };
+    createPointFigures.fcText = true;
+    try {
+      K.registerOverlay({ ...tpl, createPointFigures });
+    } catch (e) {
+      report(e, `drawing text ${name}`);
+    }
+  }
+  // What a module's template draws a drawing with (ctx.tools.look): its settings,
+  // its line color and its levels — the user's list or the tool's defaults
+  const lookOf = (chart, overlay) => {
+    const got = drawSet(chart, overlay);
+    const meta = toolMeta(overlay?.name);
+    const st = got?.s || null;
+    return { s: st, color: got?.color || accentColor(), width: st?.w || 1, dash: DS.dashOf(st), levels: DS.levelsOf(st, meta.levels || []) };
+  };
   // One more button on the bar of a selected drawing — for tools that exist already,
   // the core's and other modules' (ctx.tools.action): names — a tool name or a list
   function addToolAction(names, action) {
@@ -2647,10 +4603,11 @@ export async function createFireChart(root, opts = {}) {
     for (const name of [].concat(names)) if (typeof name === 'string' && name) toolActions.set(name, [...(toolActions.get(name) || []), action]);
   }
   // An icon in the legend of every indicator the user added, between the gear and the
-  // cross (ctx.indicators.legendButton): path — a 12×12 stroke path, onClick(cell, entry, indicator)
-  function addLegendButton({ id, path, onClick } = {}) {
+  // cross (ctx.indicators.legendButton): path — a 12×12 stroke path, onClick(cell, entry, indicator);
+  // when(cell, entry) — optional, asked on every drawing of a legend: falsy leaves the icon out, a string is the path for now
+  function addLegendButton({ id, path, onClick, when } = {}) {
     if (!/^[a-z][a-z0-9-]{0,23}$/.test(String(id || '')) || typeof path !== 'string' || typeof onClick !== 'function' || legendButtons.some((b) => b.id === id)) return;
-    legendButtons.push({ id, path, onClick });
+    legendButtons.push({ id, path, onClick, ...(typeof when === 'function' ? { when } : {}) });
     for (const cell of cells) applyLook(cell);
   }
   function addLayout(key, { title, icon } = {}) {
@@ -2723,7 +4680,8 @@ export async function createFireChart(root, opts = {}) {
       renderTabs();
       buildGrid();
     },
-    reload: (cell) => loadCell(cell),
+    // keepScale: true — the same chart loaded anew keeps a price range set by hand (features/live.js)
+    reload: (cell, { keepScale = false } = {}) => loadCell(cell, { keepScale: keepScale === true }),
     rebuild: () => {
       renderTabs();
       buildGrid();
@@ -2731,8 +4689,14 @@ export async function createFireChart(root, opts = {}) {
     setLayout,
     setTool,
     applyLook,
+    // Run fn (an overrideYAxis of the price pane of its own) keeping a price range the user set by hand (price-scale.js)
+    keepScale: (cell, fn) => (cell?.chart && typeof fn === 'function' ? PS.keepPriceScale(cell.chart, fn) : undefined),
     applyIndicators,
     refreshDrawings: (cell) => (cell ? showDrawings(cell) : cells.forEach(showDrawings)),
+    addDrawings,
+    // Replace the drawings of a symbol with a list in the saved form (cleaned, capped, undoable) —
+    // the drawings made in another window of the same user (features/windows.js); true when changed
+    setDrawings: (ref, list) => (C.okRef(ref) && Array.isArray(list) ? setDrawList(ref, list) : false),
     symbolInfo,
     symbolMissing: isMissing,
     fetchBars,
@@ -2748,10 +4712,36 @@ export async function createFireChart(root, opts = {}) {
         api[k] = v;
       }
     },
-    indicators: { register: registerIndicator, title: indTitle, defaults: defaultParams, has: (name) => indKnown(name) || moreIndicators.has(name), ready: () => loadPack().then(() => undefined), legendButton: addLegendButton },
-    tools: { add: addTool, action: addToolAction, list: () => TOOL_GROUPS.flatMap((g) => g.tools.map((t) => ({ group: g.key, name: t[0], title: T(t[1]) }))) },
-    layouts: { add: addLayout },
-    ui: { el, btn, esc, icon: svg, dot, icons: P, openPop, closePop, openDialog, searchSymbol: openSearch, download, fileBase, topButton, sidePanel, bottomPanel, add: addTo },
+    indicators: {
+      register: registerIndicator,
+      title: indTitle,
+      // The short name of the legend (RSI, the title of a script), as the "On this chart" rows show it
+      label: indLabel,
+      defaults: defaultParams,
+      has: (name) => indKnown(name) || moreIndicators.has(name),
+      ready: () => loadPack().then(() => undefined),
+      legendButton: addLegendButton,
+      // An item of cell.st.inds: its settings window, hide or show it, take it off the chart (docs/FEATURES.md, "Indicators")
+      settings: (cell, x) => cells.includes(cell) && cell.st.inds.includes(x) && openIndSettings(cell, x),
+      hide: (cell, x, yes = true) => cells.includes(cell) && cell.st.inds.includes(x) && setHidden(cell, x, yes),
+      remove: (cell, x) => cells.includes(cell) && removeInd(cell, x),
+    },
+    tools: {
+      add: addTool,
+      action: addToolAction,
+      declare: declareTool,
+      take: takeTool,
+      look: lookOf,
+      group: (key, { title } = {}) => {
+        if (!/^[a-z][a-z0-9-]{1,23}$/.test(String(key || ''))) return;
+        groupOf(key);
+        if (title && !GROUP_TITLES[key]) GROUP_TITLES[key] = String(title);
+      },
+      list: () => TOOL_GROUPS.flatMap((g) => g.tools.map((t) => ({ group: g.key, name: t[0], title: T(t[1]), ...(t[3]?.sub ? { sub: t[3].sub } : {}), loaded: !t[3]?.load || Boolean(t[3].loaded) }))),
+    },
+    // size(key) — how many charts a layout has, 0 for a layout nobody declared
+    layouts: { add: addLayout, size: (key) => (Object.hasOwn(LAY, String(key)) ? LAY[String(key)] : 0) },
+    ui: { el, btn, esc, icon: svg, dot, icons: P, openPop, closePop, openDialog, openWindow, closeWindow, searchSymbol: openSearch, download, fileBase, topButton, sidePanel, bottomPanel, add: addTo },
     theme: { color, alpha, rgba, bg: bgColor, styles: themeStyles, font: FONT, lineColors: LINE_COLORS },
   };
   for (const f of features) {
@@ -2771,22 +4761,39 @@ export async function createFireChart(root, opts = {}) {
       report(e, `feature ${f.name}`);
     }
   }
+  // Templates are final once the modules are set up: tools with a text on them get it now, the engine's muted ones their clicks
+  for (const g of TOOL_GROUPS) for (const t of g.tools) if ((t[3]?.settings?.includes('text') || ENGINE_MUTED.has(t[0])) && !t[3].load) decorate(t[0]);
   renderTools();
 
   openRef(askedRef);
   renderTabs();
   buildGrid();
 
+  if (!EMB) {
+    document.addEventListener('visibilitychange', onViewHide);
+    globalThis.addEventListener?.('pagehide', noteViews);
+  }
+  if (sync?.save) {
+    document.addEventListener('visibilitychange', onHide);
+    globalThis.addEventListener?.('pagehide', flush);
+    globalThis.addEventListener?.('online', onOnline);
+  }
   // Remote state (options.sync): the fresher of the two wins — local or remote
   if (sync?.load) {
     try {
       const j = await sync.load();
       me = Boolean(j?.signedIn);
-      if (me && j.state && Number(j.at) > state.at) {
+      // This browser saw a newer state in the account and said so: the account's opens
+      const mark = me ? staleMark() : 0;
+      if (me) clearStale();
+      // A guest's state (see ownerKey) does not replace the account's
+      const guest = me && ownerMark() !== 'acct';
+      markOwner(me ? 'acct' : 'guest');
+      if (me && j.state && (guest || Number(j.at) > state.at || (mark && Number(j.at) >= mark))) {
         state = C.normState(j.state, defaults, EXT);
         if (EMB) EM.embedState(state, EMB, normCell);
         openRef(askedRef);
-        storage.save(state);
+        keepLocal();
         emit('state:load', state);
         buildGrid();
       } else if (me && state.at > Number(j?.at || 0)) post();
@@ -2815,7 +4822,7 @@ export async function createFireChart(root, opts = {}) {
       buildGrid();
     },
     /** Re-read --fc-* CSS variables and repaint. */
-    refreshTheme: repaint,
+    refreshTheme: () => repaint(true),
     /** Listen to an event of the terminal or of a feature module (docs/FEATURES.md); returns the unsubscribe function. */
     on,
     /** The embedded mode (options.embed), null in a regular terminal — docs/API.md, "Embedded chart". */
@@ -2838,17 +4845,26 @@ export async function createFireChart(root, opts = {}) {
       : null,
     /** Remove charts and listeners. */
     destroy: () => {
+      // A save still waiting goes out now, as when the page is closed; no retries after
+      flush();
       gone = true;
       emit('destroy');
       for (const c of cells) emit('cell:dispose', c);
       bus.clear();
       themeWatch.disconnect();
       resizeWatch.disconnect();
+      favWatch?.disconnect();
       topWatch?.disconnect();
       document.removeEventListener('pointerdown', onDocPointer);
       document.removeEventListener('keydown', onKey);
       document.removeEventListener('fullscreenchange', onFull);
+      document.documentElement.classList.remove('fc-winfull-page');
       globalThis.removeEventListener?.('scroll', onPageScroll);
+      document.removeEventListener('visibilitychange', onHide);
+      globalThis.removeEventListener?.('pagehide', flush);
+      document.removeEventListener('visibilitychange', onViewHide);
+      globalThis.removeEventListener?.('pagehide', noteViews);
+      globalThis.removeEventListener?.('online', onOnline);
       closePop();
       portal?.remove();
       for (const c of cells) {
@@ -2856,6 +4872,9 @@ export async function createFireChart(root, opts = {}) {
         clearTimeout(c.press);
         c.gen++;
         c.scroll?.off();
+        c.touch?.off();
+      c.panes?.off();
+      c.wheel?.off();
         K.dispose(c.holder);
       }
       cells = [];

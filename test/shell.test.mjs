@@ -68,7 +68,10 @@ test('a module that loads on demand: the stand-in is a valid feature, keeps the 
   for (const f of Object.values(LAZY)) {
     assert.equal(checkFeature(f), null, f.name);
     assert.equal(f.lazy, true);
-    for (const lang of ['ru', 'es', 'fr']) assert.ok(Object.keys(f.strings[lang] || {}).length, `${f.name}: a dictionary of its own for ${lang}`);
+    // A module with phrases has its stand-in dictionary in every language; one that shows nothing of its own
+    // (atr-daily — a second series for an indicator) has none, and its file asks for no translation
+    if (['ru', 'es', 'fr'].some((lang) => Object.keys(f.strings[lang] || {}).length)) for (const lang of ['ru', 'es', 'fr']) assert.ok(Object.keys(f.strings[lang] || {}).length, `${f.name}: a dictionary of its own for ${lang}`);
+    else assert.doesNotMatch(fs.readFileSync(new URL(`../src/features/${f.name}.js`, import.meta.url), 'utf8'), /\bT\(/, `${f.name}: phrases without a dictionary`);
   }
   const src = fs.readFileSync(new URL('../src/lazy.js', import.meta.url), 'utf8');
   assert.doesNotMatch(src, /^\s*import[^(\n]*features\//m);

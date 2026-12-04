@@ -3,12 +3,20 @@
 // The menu: "Share via…" (the system share sheet, where the browser has one),
 // "Copy link", "Copy image", "Download image". The picture is the snapshot of
 // the active chart (features/snapshot.js) with a header and, if the host gave
-// one, its brand (options.brand).
+// one, its brand (options.brand). A tab of several charts adds the choice
+// "Whole tab" (on by default): the link then carries the layout with all its
+// charts and the picture shows them all — as long as the tab fits the link
+// (SHARE_LIMITS.tabChars); a bigger one is shared as the active chart, with a
+// note in the menu.
 //
 // The link is made by the host: the module hands it the chart as plain data
 // and gets an address back —
 //   providers: { share: async (payload) => 'https://example.com/c/abc' }     // or { url: '…' }
-//   payload: { v: 1, cell: <state of the chart>, draw: [<drawings of its symbol>], x?: { <module>: <its extras> } }
+//   payload: { v: 1, cell: <state of the chart>, draw: [<drawings of its symbol>], x?: { <module>: <its extras> },
+//              tab?: { layout, on, cells: [<state of each chart, null at `on`>], draw: { <symbol>: [<drawings>] } } }
+// `tab` — the whole tab: `cells[on]` is `cell` itself (null in the list, so a
+// module that adjusts `cell` adjusts the tab too), `tab.draw` — the drawings of
+// the other symbols of the tab. A reader that does not know `tab` shows `cell` alone.
 // `cell` is the whole state of one chart: symbol, interval, type, scale,
 // indicators and the slices of feature modules (cell.x), so whatever other
 // modules keep per chart travels with the link. Nothing else of the user's
@@ -25,16 +33,19 @@
 // Either way the data goes through the same normalizers as the user's own
 // state — a link is somebody else's text.
 //
-// Options (features: { share: { … } }): header: false — a picture without the header strip.
+// Options (features: { share: { … } }): header: false — a picture without the header strip;
 // Hooks for other modules: filter 'share:payload' (payload, cell) — change or
 // strip what is shared, add extras (payload.x[<module>]) and phrases for the
 // user (payload.notes — shown in the menu, not sent); filter 'share:accept'
 // (payload) — a shared chart is being added to the user's layout: take your
-// extras in and adjust payload.cell to what you kept; filter 'share:wait' (list) — add a promise
+// extras in and adjust payload.cell (and payload.tab.cells) to what you kept;
+// filter 'share:wait' (list) — add a promise
 // the link must wait for (a module that is still loading); events 'share:link'
 // ({ url, payload, notes }), 'share:open' ({ cell, draw }), 'share:image' ({ how:
 // 'copy' | 'download' | 'system' }).
-// Host API: chart.share.payload(), .link() → Promise<url>, .image() → Promise<Blob>, .open(payload).
+// Options: tab: false — "Whole tab" is off when the menu opens first.
+// Host API: chart.share.payload(), .link() → Promise<url>, .image() → Promise<Blob>, .open(payload),
+// .wholeTab(on?) — the "Whole tab" choice (a tab of several charts only).
 import strings from './share.i18n.js';
 import { LIMITS, normDrawing } from '../calc.js';
 import { brandOf, captionOf, snapshotBlob } from './snapshot.js';
@@ -46,7 +57,7 @@ export const SHARE_VERSION = 1;
  * texts of "My indicators" on the chart (up to 120,000 bytes: a long Pine
  * Script goes with the link too) and a little more for the other modules.
  */
-export const SHARE_LIMITS = { extras: 8, extraChars: 131072, notes: 3, note: 200 };
+export const SHARE_LIMITS = { extras: 8, extraChars: 131072, notes: 3, note: 200, tabChars: 60000 };
 const NAME_OK = /^[a-z][a-z0-9-]{1,23}$/;
 
 /**
@@ -85,17 +96,57 @@ export function sharePayload(cellState, drawings) {
 }
 
 /**
+ * The tab part of a payload: { layout, on, cells, draw } for a tab of several
+ * charts — `cells` are their states (the one at `on` is the payload's `cell`
+ * and is left null), `draw` — the drawings of the other symbols. Pure: the
+ * caller normalizes the cells.
+ */
+export function shareTab(layout, on, cellStates, drawOf = () => []) {
+  const list = Array.isArray(cellStates) ? cellStates : [];
+  if (list.length < 2 || !Number.isInteger(on) || on < 0 || on >= list.length || typeof layout !== 'string') return null;
+  const draw = {};
+  const own = list[on]?.ref;
+  for (const st of list) {
+    const ref = st?.ref;
+    if (typeof ref !== 'string' || ref === own || draw[ref]) continue;
+    const d = cleanDrawings(drawOf(ref));
+    if (d.length) draw[ref] = d;
+  }
+  return { layout, on, cells: list.map((st, i) => (i === on ? null : JSON.parse(JSON.stringify(st || null)))), draw };
+}
+/**
+ * The charts of a shared tab in their order, the payload's `cell` in its
+ * place, or null when the payload is one chart (or its tab is broken).
+ */
+export function tabCells(payload) {
+  const t = payload?.tab;
+  if (!t || typeof t !== 'object' || !Array.isArray(t.cells) || t.cells.length < 2 || !Number.isInteger(t.on) || t.on < 0 || t.on >= t.cells.length) return null;
+  if (!payload.cell || typeof payload.cell !== 'object') return null;
+  return t.cells.map((c, i) => (i === t.on ? payload.cell : c));
+}
+/** Drawings of every symbol of a payload: { <ref>: [...] } — the chart's own and the tab's. */
+function drawingsOf(payload) {
+  const out = {};
+  const t = payload?.tab;
+  if (t?.draw && typeof t.draw === 'object' && !Array.isArray(t.draw)) for (const [ref, list] of Object.entries(t.draw)) out[ref] = cleanDrawings(list);
+  const ref = payload?.cell?.ref;
+  if (typeof ref === 'string') out[ref] = cleanDrawings(payload.draw);
+  return out;
+}
+
+/**
  * A state object that shows a shared chart alone: one tab, one chart, its
- * drawings. Raw on purpose — createFireChart() normalizes whatever its
+ * drawings (a shared tab — the tab with its layout). Raw on purpose — createFireChart() normalizes whatever its
  * storage returns, with the normalizers of every feature module. The extras
  * of the modules (payload.x) become the slices of that viewer terminal
  * (state.x), so each passes its module's own normalizer.
  */
 export function shareState(payload) {
   const cell = payload && typeof payload === 'object' ? payload.cell : null;
-  const ref = cell && typeof cell.ref === 'string' ? cell.ref : '';
-  const state = { v: 1, at: 1, tabs: [{ id: 'shared', layout: '1', cells: [cell], on: 0 }], cur: 'shared', draw: {} };
-  if (ref) state.draw[ref] = cleanDrawings(payload.draw);
+  const list = tabCells(payload);
+  const tab = list ? { id: 'shared', layout: String(payload.tab.layout), cells: list, on: payload.tab.on } : { id: 'shared', layout: '1', cells: [cell], on: 0 };
+  const state = { v: 1, at: 1, tabs: [tab], cur: 'shared', draw: {} };
+  for (const [ref, d] of Object.entries(drawingsOf(list ? payload : { cell, draw: payload?.draw }))) if (d.length) state.draw[ref] = d;
   const x = cleanExtras(payload?.x);
   if (x) state.x = x;
   return state;
@@ -131,6 +182,12 @@ const CSS = `
 .fc-share-note.bad { color: var(--fc-down); }
 .fc-share .fc-mi:disabled { opacity: .5; cursor: progress; }
 .fc-share .fc-mi.go { color: var(--fc-accent); font-weight: 600; }
+.fc-share .fc-share-tab > .fc-share-box { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 16px; height: 16px; border: 1px solid var(--fc-muted); border-radius: 4px; color: var(--fc-bg); }
+.fc-share .fc-share-tab.on > .fc-share-box { border-color: var(--fc-accent); background: var(--fc-accent); }
+.fc-share .fc-share-tab.on > .fc-share-box::after { content: ''; width: 8px; height: 4px; margin-top: -2px; border-left: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(-45deg); }
+.fc-share .fc-share-tab > span:last-child { flex: 1 1 auto; }
+.fc-share .fc-share-tab.on { color: var(--fc-text); font-weight: 400; }
+.fc-share .fc-share-tab { margin-bottom: 4px; border-bottom: 1px solid var(--fc-line); border-radius: var(--fc-radius) var(--fc-radius) 0 0; }
 `;
 
 export default {
@@ -154,18 +211,50 @@ export default {
     };
 
     // ---------------------------------------------------------------- data
+    // "Whole tab" in the menu: on by default, for the tab of several charts only
+    let whole = cfg.tab !== false;
+    const many = () => ctx.cells().length > 1;
+    const wholeOf = (cell) => whole && many() && ctx.cells().includes(cell);
     // → { data, notes }: `data` is what leaves the page, `notes` — phrases the modules have for the user
-    function build(cell) {
+    function build(cell, all = wholeOf(cell)) {
       if (!cell) return null;
-      const out = ctx.pipe('share:payload', sharePayload(cell.st, ctx.state.draw[cell.st.ref]), cell);
+      const base = sharePayload(cell.st, ctx.state.draw[cell.st.ref]);
+      const t = ctx.tab();
+      if (all && t) {
+        const tab = shareTab(t.layout, ctx.cells().indexOf(cell), ctx.cells().map((c) => c.st), (ref) => ctx.state.draw[ref]);
+        if (tab) base.tab = tab;
+      }
+      const out = ctx.pipe('share:payload', base, cell);
       // Whatever the filters returned is cleaned again: the payload leaves the page
       const st = ctx.normCell(out?.cell);
       if (!st) return null;
       const data = { v: SHARE_VERSION, cell: st, draw: cleanDrawings(out.draw) };
+      const notes = (Array.isArray(out.notes) ? out.notes : []).filter((t) => typeof t === 'string' && t.trim()).slice(0, SHARE_LIMITS.notes).map((t) => t.trim().slice(0, SHARE_LIMITS.note));
+      if (base.tab) {
+        const tab = cleanTab(out.tab, st.ref);
+        // A tab too big for a link goes as its active chart: the user is told
+        if (tab && JSON.stringify({ ...data, tab }).length <= SHARE_LIMITS.tabChars) data.tab = tab;
+        else if (notes.length < SHARE_LIMITS.notes) notes.push(T('The whole tab does not fit in a link: it opens this chart only.'));
+      }
       const x = cleanExtras(out.x);
       if (x) data.x = x;
-      const notes = (Array.isArray(out.notes) ? out.notes : []).filter((t) => typeof t === 'string' && t.trim()).slice(0, SHARE_LIMITS.notes).map((t) => t.trim().slice(0, SHARE_LIMITS.note));
       return { data, notes };
+    }
+    // The tab part after the filters, cleaned: every chart through the normalizers, the drawings capped
+    function cleanTab(raw, ownRef) {
+      if (!raw || typeof raw !== 'object' || !Array.isArray(raw.cells) || !ctx.layouts.size(raw.layout) || raw.cells.length !== ctx.layouts.size(raw.layout)) return null;
+      const on = raw.on;
+      if (!Number.isInteger(on) || on < 0 || on >= raw.cells.length) return null;
+      const cells = raw.cells.map((c, i) => (i === on ? null : ctx.normCell(c)));
+      if (cells.some((c, i) => i !== on && !c)) return null;
+      const draw = {};
+      const refs = new Set(cells.filter(Boolean).map((c) => c.ref));
+      for (const [ref, list] of Object.entries(raw.draw && typeof raw.draw === 'object' ? raw.draw : {})) {
+        if (ref === ownRef || !refs.has(ref)) continue;
+        const d = cleanDrawings(list);
+        if (d.length) draw[ref] = d;
+      }
+      return { layout: raw.layout, on, cells, draw };
     }
     const payload = (cell = ctx.active()) => build(cell)?.data || null;
     const titleOf = (cell) => {
@@ -190,23 +279,33 @@ export default {
       ctx.emit('share:link', { url, payload: data, notes });
       return url;
     }
-    const image = (cell = ctx.active()) => snapshotBlob(ctx, { cells: [cell], brand, header: cfg.header !== false });
+    const image = (cell = ctx.active()) => snapshotBlob(ctx, { cells: wholeOf(cell) ? ctx.cells() : [cell], brand, header: cfg.header !== false });
     const fileOf = (cell) => `${ui.fileBase(cell)}.png`;
 
-    // Adds a shared chart to the user's own layout as a new tab
+    // Adds a shared chart (or a shared tab) to the user's own layout as a new tab
     function open(raw) {
       const first = ctx.normCell(raw && typeof raw === 'object' ? raw.cell : null);
       if (!first || ctx.state.tabs.length >= C.LIMITS.tabs) return false;
+      const state = ctx.state;
+      // A shared tab comes as a tab while all tabs together stay within LIMITS.charts, else as its active chart
+      const charts = state.tabs.reduce((sum, t) => sum + t.cells.length, 0);
+      let tab = cleanTab(raw.tab, first.ref);
+      if (tab && charts + tab.cells.length > C.LIMITS.charts) tab = null;
       // The modules take their extras in (the texts of formula scripts become the
       // user's own) and may adjust the chart to what they kept — before it is added
-      const got = ctx.pipe('share:accept', { v: SHARE_VERSION, cell: first, draw: cleanDrawings(raw.draw), x: cleanExtras(raw.x) || {} });
+      const got = ctx.pipe('share:accept', { v: SHARE_VERSION, cell: first, draw: cleanDrawings(raw.draw), x: cleanExtras(raw.x) || {}, ...(tab ? { tab } : {}) });
       const cell = ctx.normCell(got?.cell) || first;
-      const state = ctx.state;
-      const draw = cleanDrawings(got?.draw);
-      const tab = { id: C.newId(), layout: '1', cells: [cell], on: 0 };
-      state.tabs.push(tab);
-      state.cur = tab.id;
-      if (draw.length && (state.draw[cell.ref] || Object.keys(state.draw).length < C.LIMITS.drawRefs)) state.draw[cell.ref] = mergeDrawings(state.draw[cell.ref], draw);
+      // A filter may adjust the other charts of the tab too (the ids of the scripts on them)
+      const kept = tab && Array.isArray(got?.tab?.cells) && got.tab.cells.length === tab.cells.length ? { ...tab, cells: got.tab.cells.map((c, i) => (i === tab.on ? null : c)) } : tab;
+      const list = tab ? tabCells({ cell, tab: kept }).map((c) => ctx.normCell(c) || cell) : [cell];
+      const fresh = tab ? { id: C.newId(), layout: tab.layout, cells: list, on: tab.on } : { id: C.newId(), layout: '1', cells: [cell], on: 0 };
+      state.tabs.push(fresh);
+      state.cur = fresh.id;
+      const draws = drawingsOf({ cell, draw: got?.draw, ...(tab ? { tab: { ...tab, draw: got?.tab?.draw || tab.draw } } : {}) });
+      for (const [ref, d] of Object.entries(draws)) {
+        if (d.length && (state.draw[ref] || Object.keys(state.draw).length < C.LIMITS.drawRefs)) state.draw[ref] = mergeDrawings(state.draw[ref], d);
+      }
+      const draw = draws[cell.ref] || [];
       ctx.save();
       ctx.rebuild();
       ctx.emit('share:open', { cell, draw });
@@ -220,6 +319,20 @@ export default {
     function fill(box, cell, refit) {
       const cap = captionOf(cell, ctx.L);
       const head = ui.el('div', 'fc-share-head', `<b>${ui.esc(cap.sym)}</b> · ${ui.esc(cap.tf)}`);
+      // A tab of several charts: share it whole (the layout and every chart) or this chart only.
+      // A change makes a new link and a new picture: the menu is filled anew
+      let tabRow = null;
+      if (many() && ctx.cells().includes(cell)) {
+        tabRow = ui.btn(`fc-mi fc-share-tab${whole ? ' on' : ''}`, `<span class="fc-share-box"></span><span>${ui.esc(T('Whole tab'))} (${ctx.cells().length})</span>`);
+        tabRow.setAttribute('aria-pressed', String(whole));
+        tabRow.title = T('The link and the picture carry every chart of this tab and its layout');
+        tabRow.addEventListener('click', () => {
+          whole = !whole;
+          box.textContent = '';
+          fill(box, cell, refit);
+          refit();
+        });
+      }
       const field = ui.el('input', 'fc-share-url');
       field.type = 'text';
       field.readOnly = true;
@@ -395,7 +508,7 @@ export default {
           )
         )
       );
-      box.append(head, ...items, field, noteEl);
+      box.append(head, ...(tabRow ? [tabRow] : []), ...items, field, noteEl);
     }
     const menu = (anchor) => {
       const cell = ctx.active();
@@ -417,6 +530,11 @@ export default {
     // On a narrow bar the shell moves the button to its "More" menu and opens the menu under it
     ui.topButton({ side: 'right', icon: ICON.share, title: T('Share'), priority: 30, onClick: (b) => menu(b) });
 
-    ctx.expose({ share: { payload: () => payload(), link: () => link(), image: () => image(), open, canLink: Boolean(provider) } });
+    // wholeTab() — is "Whole tab" chosen; wholeTab(false) — share the active chart only
+    const wholeTab = (on) => {
+      if (on !== undefined) whole = Boolean(on);
+      return whole;
+    };
+    ctx.expose({ share: { payload: () => payload(), link: () => link(), image: () => image(), open, wholeTab, canLink: Boolean(provider) } });
   },
 };

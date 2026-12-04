@@ -45,6 +45,7 @@ import { parseTf, canonTf } from '../../intervals.js';
 import { intervalOf } from './core.js';
 import { ctxOf, langTimes, bucketOf } from './time.js';
 import { heikinAshi } from '../../calc.js';
+import { newFrame } from '../compiler.js';
 
 /**
  * Caps of requests. pairs — distinct (symbol, time frame) pairs of data one
@@ -418,21 +419,87 @@ function analyze(plan) {
   each(body, (n) => {
     if (n.t === 'call' && n.rid) nodes.set(n.rid, n);
   });
-  plan.reqFacts = { stmts, writers, nodes, slices: new Map() };
+  // What the expression of each request reads and changes, with the functions it calls — of the closed
+  // ones only (closedExpr): those are the places a context run may work out without their statement
+  const exprs = new Map();
+  for (const [rid, n] of nodes) {
+    const x = n.closed ? exprOf(n) : null;
+    if (!x) continue;
+    const f = factsOf(x, new Set());
+    for (const c of f.calls) merge(f, ofFn(c));
+    exprs.set(rid, f);
+  }
+  plan.reqFacts = { stmts, writers, nodes, exprs, slices: new Map() };
   return plan.reqFacts;
 }
-/** The statements a context run needs for the places `ids` it records, as one closure over the root frame (null — all of them). */
+const ridOf = (id) => Number(String(id).split('@')[0]);
+// The functions a place of a call goes through from the script (the path of its frame, compiler.js
+// newFrame), or null when one of them is a method — chosen by the kind of a value at run time
+function framePath(rootFx, id) {
+  const s = String(id);
+  const out = [];
+  let fx = rootFx;
+  for (const part of s.slice(s.indexOf('@') + 1).split('/').slice(1)) {
+    const def = fx && fx.defs ? fx.defs[Number(part)] : null;
+    if (!def || !def.fx) return null;
+    out.push(def);
+    fx = def.fx;
+  }
+  return out;
+}
+/**
+ * The statements a context run needs for the places `ids` it records, as one closure over the root frame
+ * (null — all of them). A statement that is there only because it holds a place — a scanner's loop over
+ * 40 symbols with a request inside, the table it fills — is left out when the place can be worked out
+ * without it: its expression is closed (closedExpr), changes no name of the script, asks for no other
+ * data, every name it reads is set by statements before that one, and its frame can be made from the
+ * plan. Such a place is worked out at the end of every bar (reach) — once per bar, as in the language,
+ * where the context computes the expression on each of its bars whatever the statement around it does.
+ * The context of a scanner then runs the indicator once, not the loop over the list forty times a bar.
+ */
 export function sliceOf(plan, ids) {
   if (!plan || !plan.steps || !plan.body) return null;
   const info = analyze(plan);
-  const rids = new Set([...ids].map((id) => Number(String(id).split('@')[0])));
-  const key = [...rids].sort((a, b) => a - b).join(',');
+  const idList = [...ids].map(String).sort();
+  const rids = new Set(idList.map(ridOf));
+  const key = idList.join(',');
   let run = info.slices.get(key);
   if (run) return run;
+  // Places that need not have their statement run: rid → what the expression reads
+  const free = new Map();
+  for (const rid of rids) {
+    const node = info.nodes.get(rid);
+    const x = info.exprs.get(rid);
+    if (!node || !x || x.writes.size || x.sites.size || !(node.sidx >= 0) || !node.args || !node.args[2]) continue;
+    if (idList.some((id) => ridOf(id) === rid && framePath(plan.root, id) === null)) continue;
+    free.set(rid, x);
+  }
+  const skip = new Set();
+  info.stmts.forEach((f, k) => {
+    let holds = false;
+    for (const r of f.sites) {
+      if (!rids.has(r)) continue;
+      holds = true;
+      const x = free.get(r);
+      if (!x) return;
+      // A name the expression reads set by this statement or a later one: the order of the bar matters
+      for (const name of x.reads) for (const j of info.writers.get(name) || []) if (j >= k) return;
+    }
+    if (holds) skip.add(k);
+  });
   const need = new Set();
   const read = new Set();
   const stack = [];
+  const readName = (x) => {
+    if (read.has(x)) return;
+    read.add(x);
+    for (const j of info.writers.get(x) || []) if (!need.has(j)) stack.push(j);
+  };
   info.stmts.forEach((f, k) => {
+    if (skip.has(k)) {
+      for (const r of f.sites) if (rids.has(r)) for (const x of free.get(r).reads) readName(x);
+      return;
+    }
     for (const r of f.sites) if (rids.has(r)) {
       stack.push(k);
       break;
@@ -442,20 +509,30 @@ export function sliceOf(plan, ids) {
     const k = stack.pop();
     if (need.has(k)) continue;
     need.add(k);
-    for (const x of info.stmts[k].reads) {
-      if (read.has(x)) continue;
-      read.add(x);
-      for (const j of info.writers.get(x) || []) if (!need.has(j)) stack.push(j);
-    }
+    for (const x of info.stmts[k].reads) readName(x);
+  }
+  // Places worked out without their statement: those of a statement left out (one that turned out to be
+  // needed after all runs and reaches its places itself)
+  const forced = new Set();
+  for (const id of idList) {
+    const r = ridOf(id);
+    if (!free.has(r)) continue;
+    let out = false;
+    info.stmts.forEach((f, k) => {
+      if (f.sites.has(r) && skip.has(k) && !need.has(k)) out = true;
+    });
+    if (out) forced.add(id);
   }
   const list = plan.steps.filter((s, k) => need.has(k)).map((s) => s.fn);
   const n = list.length;
   const nodes = info.nodes;
+  const rootFx = plan.root;
   run = (f) => {
     for (let i = 0; i < n; i++) list[i](f);
-    reach(f.rt, f, nodes);
+    reach(f.rt, f, nodes, forced, rootFx);
   };
   run.size = n;
+  run.forced = forced.size;
   info.slices.set(key, run);
   while (info.slices.size > 64) info.slices.delete(info.slices.keys().next().value);
   return run;
@@ -637,10 +714,46 @@ function failOf(c, w, node) {
 }
 
 // ---------------------------------------------------------------- request.security
-const notes = (cc, node) => {
+const notes = (cc, node, args, sc) => {
   // The tree node is the place of the call; the plan remembers that it reads other data
   node.rid = cc.meta.requests = (cc.meta.requests || 0) + 1;
+  node.closed = closedExpr(exprOf(node), sc);
 };
+// The expression of a request in the tree: the third argument, by place or by name
+const exprOf = (node) => node.list[2] || node.named.find((a) => a.name === 'expression')?.value || null;
+// Whether the expression of a request reads nothing local to where it is written (a parameter, a loop
+// variable, a name declared inside a function or a block): such an expression can be worked out with the
+// names of the script alone, so a run over another symbol need not run the statement around it (sliceOf)
+function closedExpr(expr, sc) {
+  if (!expr || !sc) return false;
+  const local = (name) => {
+    for (let s = sc; s; s = s.parent) if (s.vars.has(name)) return s.local;
+    return false;
+  };
+  const seen = new Set();
+  const stack = [expr];
+  while (stack.length) {
+    const n = stack.pop();
+    if (!n || typeof n !== 'object' || seen.has(n)) continue;
+    seen.add(n);
+    if (Array.isArray(n)) {
+      for (const x of n) stack.push(x);
+      continue;
+    }
+    if (n.t === 'id') {
+      if (local(n.name)) return false;
+      continue;
+    }
+    for (const k of Object.keys(n)) {
+      if (k === 'at' || k === 'def' || k === 'args') continue;
+      // f(…): the name of a function is not a value
+      if (k === 'callee' && n.t === 'call' && n.callee && n.callee.t === 'id') continue;
+      const v = n[k];
+      if (v && typeof v === 'object') stack.push(v);
+    }
+  }
+  return true;
+}
 const flag = (v, on) => v === true || v === on;
 function security(rt, st, args, node, f) {
   const [symArg, tfArg, expr, gaps, look, ignoreSymbol] = args;
@@ -700,17 +813,39 @@ function evaluate(rt, st, id, expr, f) {
 // A place the script did not reach on this bar of the context (a call inside `if barstate.islast`, a
 // function not called yet): its expression is worked out all the same — in the language the context
 // computes the expression on each of its bars, the condition only says when the chart reads it.
-// The frame of the place is found by its path; a function never called in the context has none yet
-function reach(rt, root, nodes) {
+// The frame of the place is found by its path; a function never called in the context has none yet.
+// A place whose statement the context leaves out (`forced`, sliceOf) gets the frames of its path made
+// here, the way a call makes them (compiler.js, enter — the parameters stay unset: a closed expression
+// reads none of them), and an error of its expression is an error of the run, as in the statement
+function reach(rt, root, nodes, forced = null, rootFx = null) {
   for (const id of rt.req.targets) {
     const at = id.indexOf('@');
     const node = nodes.get(Number(id.slice(0, at)));
     if (!node || !node.args || !node.args[2] || node.sidx < 0) continue;
+    const make = forced !== null && forced.has(id);
     let f = root;
-    for (const k of id.slice(at + 1).split('/').slice(1)) f = f && f.c[Number(k)];
+    let fx = rootFx;
+    for (const part of id.slice(at + 1).split('/').slice(1)) {
+      const k = Number(part);
+      let child = f.c[k];
+      if (make) {
+        const def = fx.defs[k];
+        if (!child) {
+          spend(rt, def.fx.nslots + 8, node);
+          child = f.c[k] = newFrame(def.fx, rt, f.root, `${f.id}/${k}`);
+        }
+        fx = def.fx;
+      }
+      f = child;
+      if (!f) break;
+    }
     if (!f) continue;
     const st = f.t[node.sidx] || (f.t[node.sidx] = {});
     if (st.vbar === rt.i) continue;
+    if (make) {
+      evaluate(rt, st, id, node.args[2], f);
+      continue;
+    }
     try {
       evaluate(rt, st, id, node.args[2], f);
     } catch (e) {

@@ -10,12 +10,19 @@
 //
 //   createFireChart(el, { providers: { alerts: {
 //     list(ref)                               → Promise<Alert[]>  alerts of the symbol; triggered ones too, for as long as the host returns them
-//     create({ ref, price, direction, note }) → Promise<Alert>
-//     update(id, patch)                       → Promise<Alert>    patch: { price?, direction?, note?, on? }
+//     create({ ref, price, direction, note, autoDelete? }) → Promise<Alert>
+//     update(id, patch)                       → Promise<Alert>    patch: { price?, direction?, note?, on?, autoDelete? }
 //     remove(id)                              → Promise
 //     canCreate(ref)                          → true | { ok: false, reason: 'signin' | 'unsupported', text?, href? }   optional, may return a promise
 //   } } })
-//   Alert: { id, price, direction: 'up' | 'down', note?, on? (false — paused), fired? (time in ms, once triggered) }
+//   Alert: { id, price, direction: 'up' | 'down', note?, on? (false — paused), fired? (time in ms, once triggered), autoDelete? }
+//
+// `autoDelete: true` — "delete after it triggers": the host removes the alert
+// the moment it fires (the notification still goes out), so the next `list`
+// no longer has it and its line leaves the chart. Only for alerts that fire
+// once; an alert without the field stays as a grey line, as before. New
+// alerts get the choice of this browser (localStorage, AUTO_DELETE_KEY; on
+// when nothing was chosen) — the checkbox in the window of the bell button.
 //
 // `direction` is the side the price comes from: 'up' — the level is above the
 // price and the alert waits for a rise to it, 'down' — the opposite. A
@@ -31,9 +38,10 @@
 // "the fast average crossed the slow one" — need a host that checks them
 // while the page is closed, so they exist only with a provider that has
 //     rules(ref) → { intervals: ['1h', '1d', …], max?, used?, test?, scripts? } | null    optional, may return a promise
-// Such an alert is { id, tf, rule, every?, intra?, note?, on?, fired?, ended?, script?, why? }
+// Such an alert is { id, tf, rule, every?, intra?, repeat?, note?, on?, fired?, ended?, script?, why?, autoDelete? }
 // (no `price`); `list` returns them next to the price alerts, `create` gets
-// { ref, tf, rule, every, intra, note, script? }, `update(id, patch, alert)` and
+// { ref, tf, rule, every, intra, repeat?, note, script?, autoDelete? } (repeat — every minute
+// while the rule holds, until the bar closes), `update(id, patch, alert)` and
 // `remove(id, alert)` get the alert as the third / second argument to tell the
 // two kinds apart. An alert on a line or a signal of the user's own script
 // (features/scripts.js) carries a copy of it — `script: { lang, id, name, src, p }`
@@ -46,10 +54,16 @@
 // Options (features: { alerts: { … } }): manageUrl — a link "All alerts" in
 // the window; refresh — ms between re-reads of the provider's list (0 — only
 // on demand); poll — ms between checks of local alerts (default 30 000).
+// Sounds (../sounds.js): an alert may carry the key of its sound (`snd`, given to `create`, patch
+// { snd } to `update`); one without it is silent (alerts made before the sounds stay quiet). A local
+// alert plays it when it fires, a host plays the sounds of the alerts it fires itself. The window of
+// the bell button has the sound of new alerts and the volume of this browser (both — localStorage).
 // Events: alerts:create, alerts:update, alerts:remove, alerts:fire (local
 // alerts only). Methods: chart.alerts.list(ref?), create({ ref?, price, note? }),
 // remove(id), refresh(), open().
 import strings from './alerts.i18n.js';
+import { isExprRef } from '../expr.js';
+import { SOUND_KEYS, cleanSound, newAlertSound, playSound, soundPref, setSoundPref } from '../sounds.js';
 
 /** Bounds of the alerts kept in the state of the terminal (no provider). */
 export const ALERT_LIMITS = { total: 100, perRef: 30, note: 120, firedKeepMs: 24 * 3600_000 };
@@ -62,7 +76,21 @@ const BELL_SIZE = 18;
 // The bell in the legend of an indicator: a 12×12 path
 const LEGEND_BELL = 'M3 8.5V5.5A3 3 0 0 1 9 5.5V8.5L10 9.6H2ZM5 10.9A1 1 0 0 0 7 10.9M6 1.4V2.4';
 /** Drawing tools an alert can be set on (the keys of FIGURES in alert-rules.js). */
-export const RULE_TOOLS = ['segment', 'rayLine', 'straightLine', 'horizontalStraightLine', 'priceLine', 'horizontalRayLine', 'horizontalSegment', 'parallelStraightLine', 'priceChannelLine', 'rect'];
+export const RULE_TOOLS = ['segment', 'rayLine', 'straightLine', 'horizontalStraightLine', 'priceLine', 'horizontalRayLine', 'horizontalSegment', 'parallelStraightLine', 'priceChannelLine', 'rect',
+  // features/trendtools.js and features/pitchforks.js
+  'infoLine', 'trendAngle', 'crossLine', 'flatChannel', 'disjointChannel', 'pitchfork', 'schiffPitchfork', 'modSchiffPitchfork', 'insidePitchfork'];
+/** Drawing tools with the bell shown dimmed: an alert cannot follow them yet (the Fibonacci channel of features/fibchannel.js and the tools listed below). */
+export const NO_RULE_TOOLS = ['fibChannel',
+  // features/trendtools.js and features/pitchforks.js: a filled arrow, a band that moves with the bars, rays
+  'arrowMarker', 'regressionTrend', 'pitchfan',
+  // shapes, freehand and cycles of features/draw-shapes.js and features/draw-patterns.js
+  'ellipse', 'rotatedRect', 'arcLine', 'curveLine', 'doubleCurve', 'polyline', 'pathLine', 'highlighter', 'cypherPattern', 'elliottDoubleCombo', 'elliottTripleCombo', 'cyclicLines', 'timeCycles', 'sineLine',
+  // Fibonacci and Gann tools of features/fibtools.js and features/gann.js: many lines, arcs and fans — no one line to cross
+  'fibTimeZone', 'fibTrendTime', 'fibSpeedFan', 'fibSpeedArcs', 'fibCircles', 'fibSpiral', 'fibWedge', 'gannBox', 'gannSquareFixed', 'gannSquare', 'gannFan',
+  // Notes and marks (features/notes.js) and forecast tools (features/forecast.js): not a line to cross; listed
+  // by name so that the bell does not pull those packs in
+  'noteCard', 'anchoredNote', 'anchoredText', 'callout', 'commentBubble', 'priceTag', 'priceNote', 'signpost', 'pinMark', 'flagMark', 'arrowMarkUp', 'arrowMarkDown', 'arrowMarkLeft', 'arrowMarkRight', 'iconMark', 'emojiMark', 'tableNote', 'anchoredTable',
+  'anchoredVwap', 'anchoredProfile', 'forecastLine', 'barsPattern', 'ghostFeed', 'sectorTool', 'datePriceRange'];
 /** Is the figure of a rule this very drawing: the same tool at the same points. */
 export const sameFigure = (fig, drawing) => Boolean(fig && drawing && fig.n === drawing.n && Array.isArray(fig.p) && Array.isArray(drawing.p) && fig.p.length <= drawing.p.length && fig.p.every((pt, i) => Array.isArray(pt) && pt[0] === (drawing.p[i]?.[0] ?? null) && pt[1] === (drawing.p[i]?.[1] ?? null)));
 /** What the host said about alerts by a rule for a symbol: { ok, intervals, max, used, test }. */
@@ -72,6 +100,25 @@ export function cleanCaps(v) {
   const sc = v.scripts && typeof v.scripts === 'object' ? v.scripts : {};
   const scripts = { langs: (Array.isArray(sc.langs) ? sc.langs : []).filter((x) => typeof x === 'string').slice(0, 8), max: Number(sc.max) || 0, used: Number(sc.used) || 0 };
   return { ok: true, intervals: v.intervals.filter((x) => typeof x === 'string').slice(0, 40), max: Number(v.max) || 0, used: Number(v.used) || 0, test: Boolean(v.test), scripts };
+}
+
+/** Where this browser keeps the choice "delete new alerts after they trigger". */
+export const AUTO_DELETE_KEY = 'fc-alert-autodelete';
+
+/** Whether new alerts are deleted after they trigger: the choice of this browser, on when nothing was chosen. */
+export function autoDeletePref(store = globalThis.localStorage) {
+  try {
+    return store?.getItem(AUTO_DELETE_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+export function setAutoDeletePref(on, store = globalThis.localStorage) {
+  try {
+    store?.setItem(AUTO_DELETE_KEY, on ? '1' : '0');
+  } catch {
+    // a closed storage: the choice lives until the page is closed
+  }
 }
 
 /** A note is one short line of plain text. */
@@ -95,6 +142,8 @@ export function cleanAlert(raw, ref = '') {
     note: cleanNote(raw.note),
     on: raw.on !== false,
     fired: Number.isFinite(fired) && fired > 0 ? fired : null,
+    ...(cleanSound(raw.snd) ? { snd: cleanSound(raw.snd) } : {}),
+    ...(raw.autoDelete === true ? { autoDelete: true } : {}),
   };
 }
 
@@ -115,6 +164,8 @@ export function normStore(raw, h, now = Date.now()) {
     if (a.note) out.note = a.note;
     if (!a.on) out.on = false;
     if (a.fired) out.fired = a.fired;
+    if (a.snd) out.snd = a.snd;
+    if (a.autoDelete) out.autoDelete = true;
     list.push(out);
   }
   return list.length ? { list } : undefined;
@@ -165,6 +216,21 @@ export const boardItems = (list, i = -1, value = null) => (list || []).map((a, k
  * Without a board, or if it answers something unexpected, the bell stays on
  * its line.
  */
+/** The side of the "add alert" button by the price scale, px. */
+export const PLUS_SIZE = 14;
+
+/**
+ * Where the "add alert" button stands in the price pane at the pointer's `y`
+ * (pane pixels; `width` — of the pane): an outline square right by the price
+ * scale, inside the pane, so the scale's price label stays uncovered; when a
+ * bell of an alert (`bells` — their y) is within reach it steps left of the
+ * bells column, so the bell can still be grabbed.
+ */
+export function plusSpot(width, y, bells = []) {
+  const near = (bells || []).some((b) => Number.isFinite(b) && Math.abs(b - y) < BELL_SIZE);
+  return { x: width - PLUS_SIZE - (near ? BELL_SIZE + 8 : 2), y: y - PLUS_SIZE / 2 };
+}
+
 export function bellSpot(board, cell, list, id, value, toPixel, height, y) {
   if (!cell || typeof board?.place !== 'function' || typeof toPixel !== 'function') return y;
   try {
@@ -193,16 +259,18 @@ export function localAlerts({ read, write, newId, now = () => Date.now() }) {
         if (a.note) out.note = a.note;
         if (!a.on) out.on = false;
         if (a.fired) out.fired = a.fired;
+        if (a.snd) out.snd = a.snd;
+        if (a.autoDelete) out.autoDelete = true;
         return out;
       })
     );
   return {
     all,
     list: async (ref) => all().filter((a) => a.ref === ref && !(a.fired && now() - a.fired > ALERT_LIMITS.firedKeepMs)),
-    async create({ ref, price, direction, note }) {
+    async create({ ref, price, direction, note, snd, autoDelete }) {
       const list = all();
       if (list.length >= ALERT_LIMITS.total || list.filter((a) => a.ref === ref).length >= ALERT_LIMITS.perRef) throw fail('limit');
-      const a = cleanAlert({ id: newId(), ref, price, direction, note });
+      const a = cleanAlert({ id: newId(), ref, price, direction, note, snd, autoDelete });
       if (!a) throw fail('price');
       put([...list, a]);
       return a;
@@ -216,6 +284,12 @@ export function localAlerts({ read, write, newId, now = () => Date.now() }) {
       if (patch.note !== undefined) a.note = cleanNote(patch.note);
       if (patch.on !== undefined) a.on = Boolean(patch.on);
       if (patch.fired !== undefined) a.fired = patch.fired || null;
+      if (patch.snd !== undefined) {
+        if (cleanSound(patch.snd)) a.snd = cleanSound(patch.snd);
+        else delete a.snd;
+      }
+      if (patch.autoDelete === true) a.autoDelete = true;
+      else if (patch.autoDelete === false) delete a.autoDelete;
       put(list);
       return a;
     },
@@ -241,6 +315,8 @@ export default {
 .fc-alerts-h span { color: var(--fc-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc-alerts-new { display: grid; grid-template-columns: 110px 1fr; gap: 6px; }
 .fc-alerts-new .fc-in { margin: 0; min-width: 0; }
+.fc-alerts-auto { grid-column: 1 / -1; display: flex; align-items: center; gap: 6px; color: var(--fc-muted); cursor: pointer; }
+.fc-alerts-auto input { margin: 0; accent-color: var(--fc-accent); }
 .fc-alerts-add { grid-column: 1 / -1; justify-content: center; border-color: var(--fc-accent); background: var(--fc-accent); color: var(--fc-bg); font-weight: 600; }
 .fc-alerts-add:hover { background: var(--fc-accent); filter: brightness(1.1); }
 .fc-alerts-msg { margin: 0; color: var(--fc-muted); }
@@ -259,9 +335,13 @@ export default {
 .fc-alerts-tip { margin: 0; color: var(--fc-muted); font-size: 12px; }
 .fc-alerts-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; color: var(--fc-muted); }
 .fc-alerts-foot[hidden] { display: none; }
-.fc-alerts-plus { position: absolute; z-index: 5; display: flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 4px; background: var(--fc-accent); color: var(--fc-bg); }
+.fc-alerts-snd { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; width: 100%; }
+.fc-alerts-snd > span:first-child { flex: 0 0 100%; }
+.fc-alerts-snd .fc-in { margin: 0; width: auto; min-width: 0; flex: 1 1 auto; }
+.fc-alerts-vol { flex: 0 1 90px; min-width: 50px; accent-color: var(--fc-accent); }
+.fc-alerts-plus { position: absolute; z-index: 5; display: flex; align-items: center; justify-content: center; box-sizing: border-box; width: 14px; height: 14px; padding: 0; border: 1px solid var(--fc-accent); border-radius: 3px; background: var(--fc-bg); color: var(--fc-accent); }
 .fc-alerts-plus[hidden] { display: none; }
-.fc-alerts-plus svg { width: 14px; height: 14px; }
+.fc-alerts-plus svg { width: 10px; height: 10px; stroke-width: 2; }
 .fc-alerts-toast { position: absolute; z-index: 45; left: 50%; bottom: 52px; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; max-width: min(420px, calc(100% - 24px)); padding: 8px 12px; border: 1px solid var(--fc-line); border-radius: var(--fc-radius); background: var(--fc-bg); color: var(--fc-text); box-shadow: 0 8px 24px rgba(0, 0, 0, .35); }
 .fc-alerts-toast[hidden] { display: none; }
 .fc-alerts-toast svg { flex: none; color: var(--fc-accent); }
@@ -289,7 +369,29 @@ export default {
       note: ui.icon('<path d="M4 16l3-1 8-8-2-2-8 8z"/><path d="M12 6l2 2"/>'),
       pause: ui.icon('<path d="M7.5 5v10M12.5 5v10"/>'),
       play: ui.icon('<path d="M7 5l8 5-8 5z"/>'),
+      sound: ui.icon('<path d="M4 8h3l4-3.5v11L7 12H4z"/><path d="M14 7.500a3.500 3.500 0 010 5"/>'),
+      mute: ui.icon('<path d="M4 8h3l4-3.5v11L7 12H4z"/><path d="M14 8l4 4M18 8l-4 4"/>'),
     };
+    // The sounds by key, in the words of the user; an alert without a sound is silent
+    const SOUND_NAMES = { bell: T('Bell'), chime: T('Chime'), beep: T('Short beep'), ding: T('Ding'), alarm: T('Alarm'), drop: T('Drop'), none: T('No sound') };
+    const soundName = (k) => SOUND_NAMES[cleanSound(k) || 'none'];
+    const silent = (a) => !a.snd || a.snd === 'none';
+    // The sound of one alert: a list to pick from, each choice is heard at once; `set(key)` keeps it
+    function pickSound(anchor, a, set = (snd) => change(a, { snd })) {
+      ui.openPop(anchor, 'fc-menu', (box) => {
+        box.appendChild(ui.el('div', 'fc-hint', ui.esc(T('Sound of this alert'))));
+        const cur = cleanSound(a.snd) || 'none';
+        for (const k of SOUND_KEYS) {
+          const b = ui.btn(`fc-mi${cur === k ? ' on' : ''}`, `<span>${ui.esc(SOUND_NAMES[k])}</span>`);
+          b.addEventListener('click', () => {
+            ui.closePop();
+            playSound(k);
+            if (cur !== k) set(k);
+          });
+          box.appendChild(b);
+        }
+      });
+    }
 
     // ref → { list, can, at, loading }: what is known about the alerts of a symbol
     const known = new Map();
@@ -475,6 +577,16 @@ export default {
     function load(ref, force = false) {
       const e = entryOf(ref);
       if (e.loading) return e.loading;
+      // A chart of an expression ('SBER/IMOEX', features/ratio.js): unless the provider says it checks
+      // a value of an expression (`expressions: true`), an honest refusal, and no request
+      if (isExprRef(ref) && !(hosted && host.expressions === true)) {
+        e.list = [];
+        e.rules = [];
+        e.can = { ok: false, reason: 'unsupported', text: T('Alerts are not set on a chart of an expression yet: set them on each symbol'), href: '' };
+        e.at = Date.now();
+        drawRef(ref);
+        return Promise.resolve(e);
+      }
       if (!force && e.at && Date.now() - e.at < 5000) return Promise.resolve(e);
       e.loading = Promise.all([Promise.resolve().then(() => api.list(ref)), Promise.resolve().then(() => (hosted && typeof host.canCreate === 'function' ? host.canCreate(ref) : true)), Promise.resolve().then(() => (ruleHost ? host.rules(ref) : null)).catch(() => null)])
         .then(([rows, can, caps]) => {
@@ -507,7 +619,7 @@ export default {
       toast(can.text || T('Alerts are not available for this symbol'), { err: true });
     }
 
-    async function add(cell, rawPrice, note = '') {
+    async function add(cell, rawPrice, note = '', autoDelete = autoDeletePref()) {
       if (!cell) return null;
       const ref = cell.st.ref;
       const e = await load(ref);
@@ -518,7 +630,9 @@ export default {
       const last = lastPrice(cell);
       if (last !== null && roundPrice(last, precision) === price) return toast(T('The price is already at this level'), { err: true }), null;
       try {
-        const made = cleanAlert(await api.create({ ref, price, direction: directionOf(price, last ?? price), note: cleanNote(note) }), ref);
+        // A new alert gets the sound this browser chose for new ones (the bell when nothing was chosen)
+        // …and is deleted after it triggers if this browser chose so (on when nothing was chosen)
+        const made = cleanAlert(await api.create({ ref, price, direction: directionOf(price, last ?? price), note: cleanNote(note), snd: newAlertSound(), ...(autoDelete === true ? { autoDelete: true } : {}) }), ref);
         if (!made) throw new Error('alert');
         made.ref = ref;
         e.list = [...e.list.filter((a) => a.id !== made.id), made];
@@ -651,9 +765,17 @@ export default {
           note.maxLength = ALERT_LIMITS.note;
           note.placeholder = T('Note (optional)');
           note.setAttribute('aria-label', T('Note (optional)'));
+          // "Delete after it triggers": the choice of this browser for every new alert — here, from the chart menu and the "+"
+          const auto = ui.el('label', 'fc-alerts-auto');
+          const box2 = ui.el('input');
+          box2.type = 'checkbox';
+          box2.checked = autoDeletePref();
+          box2.addEventListener('change', () => setAutoDeletePref(box2.checked));
+          auto.append(box2, ui.el('span', '', ui.esc(T('Delete after it triggers'))));
+          auto.title = T('The alert fires once, sends the notification and leaves the chart');
           const submit = ui.btn('fc-tb fc-alerts-add', ui.esc(T('Add alert')));
           submit.type = 'submit';
-          form.append(price, note, submit);
+          form.append(price, note, auto, submit);
           form.addEventListener('submit', async (ev) => {
             ev.preventDefault();
             if (await add(cell, Number(String(price.value).replace(/\s+/g, '').replace(',', '.')), note.value)) note.value = '';
@@ -694,7 +816,9 @@ export default {
           edit.addEventListener('click', () => editNote(a));
           const sw = ui.btn('fc-ib', a.on ? ICON.pause : ICON.play, a.on ? T('Pause') : T('Resume'));
           sw.addEventListener('click', () => change(a, { on: !a.on }));
-          row.append(edit, sw);
+          const snd = ui.btn('fc-ib', silent(a) ? ICON.mute : ICON.sound, `${T('Sound')}: ${soundName(a.snd)}`);
+          snd.addEventListener('click', () => pickSound(snd, a));
+          row.append(edit, snd, sw);
         }
         const del = ui.btn('fc-ib', ui.icons.trash, T('Delete'));
         del.addEventListener('click', () => drop(a));
@@ -721,7 +845,47 @@ export default {
         all.href = cfg.manageUrl;
         foot.appendChild(all);
       }
+      // The sound of new alerts and the volume of this browser — under everything else
+      if (e.can.ok || !hosted) foot.appendChild(soundRow());
       foot.hidden = !foot.children.length;
+    }
+
+    // The sound of new alerts and the volume of this browser: a list, a slider and a button to hear it
+    function soundRow() {
+      const row = ui.el('div', 'fc-alerts-snd');
+      const pref = soundPref();
+      row.appendChild(ui.el('span', '', ui.esc(T('Sound of new alerts'))));
+      const sel = ui.el('select', 'fc-in');
+      sel.setAttribute('aria-label', T('Sound of new alerts'));
+      for (const k of SOUND_KEYS) {
+        const o = ui.el('option');
+        o.value = k;
+        o.textContent = SOUND_NAMES[k];
+        sel.appendChild(o);
+      }
+      sel.value = pref.k;
+      const vol = ui.el('input', 'fc-alerts-vol');
+      vol.type = 'range';
+      vol.min = '0';
+      vol.max = '100';
+      vol.step = '5';
+      vol.value = String(Math.round(pref.v * 100));
+      vol.setAttribute('aria-label', T('Volume'));
+      vol.title = T('Volume');
+      const hear = ui.btn('fc-ib', ICON.play, T('Listen'));
+      const keep = () => setSoundPref({ k: sel.value, v: Number(vol.value) / 100 });
+      sel.addEventListener('change', () => {
+        keep();
+        playSound(sel.value);
+        renderPanel();
+      });
+      vol.addEventListener('change', () => {
+        keep();
+        playSound(sel.value);
+      });
+      hear.addEventListener('click', () => playSound(sel.value, Number(vol.value) / 100));
+      row.append(sel, vol, hear);
+      return row;
     }
 
     // ---------------------------------------------------------------- alerts by a rule: an indicator, a drawing
@@ -741,7 +905,7 @@ export default {
     const loadRules = () =>
       rulesLoading ||
       (rulesLoading = import('../alert-rules-ui.js').then(
-        (m) => (rules = m.setupRules(ctx, { api, host, entryOf, load, toast, failText, deny, drawRef, sync, heldAt, symOf, fmt, ICON, GROUP, BELL, CHECK, SLASH, BELL_SIZE })),
+        (m) => (rules = m.setupRules(ctx, { api, host, entryOf, load, toast, failText, deny, drawRef, sync, heldAt, symOf, fmt, ICON, GROUP, BELL, CHECK, SLASH, BELL_SIZE, pickSound, soundName, silent, newAlertSound, autoDeletePref, setAutoDeletePref })),
         (e) => {
           rulesLoading = null;
           throw e;
@@ -753,11 +917,24 @@ export default {
         .then((e) => (e.can.ok ? loadRules().then(fn) : deny(e.can)))
         .catch(() => toast(T('Could not save the alert'), { err: true }));
     if (ruleHost) {
+      // Another module asks for the form of an alert on an indicator filled with its rule (the signals of
+      // an indicator: "Create an alert on the signal", features/signals.js); `ruleable` says the form exists
+      ctx.filter('alerts:ruleable', () => true);
+      ctx.on('alerts:rule', ({ cell, name, params, rule } = {}) => {
+        if (cell && ctx.cells().includes(cell)) openRule(cell, (r) => r.openIndicator(cell, { name, calcParams: params || [] }, rule));
+      });
       ctx.tools.action(RULE_TOOLS, {
         title: T('Alert on this drawing'),
         icon: ICON.bell,
         on: ({ cell, drawing }) => entryOf(cell.st.ref).rules.some((a) => a.tf === cell.st.tf && !a.fired && !a.ended && sameFigure(a.rule?.fig, drawing)),
         onClick: ({ cell, drawing }) => openRule(cell, (r) => r.openDrawing(cell, drawing)),
+      });
+      // Tools an alert cannot follow yet: the bell is there, dimmed, and says so instead of an error
+      ctx.tools.action(NO_RULE_TOOLS, {
+        title: T('No alerts on this drawing yet'),
+        icon: ICON.bell,
+        off: true,
+        onClick: () => toast(T('No alerts on this drawing yet')),
       });
       ctx.indicators.legendButton({ id: 'alert', path: LEGEND_BELL, onClick: (cell, entry, indicator) => openRule(cell, (r) => r.openIndicator(cell, indicator)) });
       // A drawing with an alert was moved or removed: the alert follows it or goes with it
@@ -805,7 +982,7 @@ export default {
       // Whole pixels, as the engine's mouse events have them: the price then equals the crosshair label
       const x = Math.floor(ev.clientX) - r.left;
       const y = Math.floor(ev.clientY) - r.top;
-      if (!pane || !(x >= pane.left && x <= pane.left + pane.width && y >= pane.top + 9 && y <= pane.top + pane.height - 9)) return hide();
+      if (!pane || !(x >= pane.left && x <= pane.left + pane.width && y >= pane.top + PLUS_SIZE / 2 && y <= pane.top + pane.height - PLUS_SIZE / 2)) return hide();
       const at = [].concat(cell.chart.convertFromPixel?.([{ x: x - pane.left, y }], { paneId: 'candle_pane', absolute: true }) || [])[0];
       if (typeof at?.value !== 'number' || !(at.value > 0)) return hide();
       if (!s.plus) {
@@ -817,21 +994,29 @@ export default {
         cell.box.appendChild(s.plus);
       }
       s.price = at.value;
-      s.plus.style.left = `${Math.round(cell.holder.offsetLeft + pane.left + pane.width - 42)}px`;
-      s.plus.style.top = `${Math.round(cell.holder.offsetTop + y - 9)}px`;
+      const bells = listOf(cell.st.ref).map((a) => [].concat(cell.chart.convertToPixel?.([{ value: a.price }], { paneId: 'candle_pane' }) || [])[0]?.y);
+      const spot = plusSpot(pane.width, y - pane.top, bells);
+      s.plus.style.left = `${Math.round(cell.holder.offsetLeft + pane.left + spot.x)}px`;
+      s.plus.style.top = `${Math.round(cell.holder.offsetTop + pane.top + spot.y)}px`;
       s.plus.hidden = false;
     }
 
     // ---------------------------------------------------------------- local alerts: the check
     function fire(a, price, cell) {
       a.fired = Date.now();
-      local.update(a.id, { fired: a.fired }).catch(() => {});
+      if (a.autoDelete) {
+        // "Delete after it triggers": the message below still goes out, the line leaves the chart
+        const e = entryOf(a.ref);
+        e.list = e.list.filter((x) => x.id !== a.id);
+        local.remove(a.id).catch(() => {});
+      } else local.update(a.id, { fired: a.fired }).catch(() => {});
       drawRef(a.ref);
       const shown = cell || ctx.cells().find((c) => c.st.ref === a.ref) || null;
       const sym = shown ? symOf(shown) : a.ref;
       const level = shown ? fmt(a.price, shown) : String(a.price);
       const text = `${sym}: ${a.direction === 'up' ? T('the price rose to') : T('the price fell to')} ${level}${a.note ? ` · ${a.note}` : ''}`;
       toast(text, { ms: 15000 });
+      playSound(a.snd).catch(() => {});
       try {
         if (typeof Notification !== 'undefined' && Notification.permission === 'granted') new Notification(T('Price alert'), { body: text, tag: `fc-alert-${a.id}` });
       } catch {
@@ -930,7 +1115,8 @@ export default {
         /** Alerts of a symbol the module knows (the active chart by default). */
         list: (ref = ctx.active()?.st.ref) => listOf(ref).map((a) => ({ ...a })),
         /** Create an alert on the active chart, or on the chart of `ref` if it is on screen. */
-        create: ({ ref, price, note } = {}) => add((ref && ctx.cells().find((c) => c.st.ref === ref)) || ctx.active(), price, note),
+        // autoDelete: true / false; left out — the choice of this browser, as in the window
+        create: ({ ref, price, note, autoDelete } = {}) => add((ref && ctx.cells().find((c) => c.st.ref === ref)) || ctx.active(), price, note, typeof autoDelete === 'boolean' ? autoDelete : autoDeletePref()),
         remove: (id) => {
           const a = findAlert(String(id));
           return a ? drop(a) : Promise.resolve(false);

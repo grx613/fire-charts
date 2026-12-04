@@ -1,0 +1,36 @@
+// Fire Charts — the dictionary of windows-link.js: opening windows and linking them.
+export default {
+  ru: {
+    'And the interval': 'И интервал',
+    'Not linked': 'Без связи',
+    'Place new windows on other monitors': 'Открывать новые окна на других мониторах',
+    'The browser blocked the new window: allow pop-ups for this site': 'Браузер не дал открыть окно: разрешите всплывающие окна для этого сайта',
+    'The browser did not allow placing windows on monitors': 'Браузер не разрешил расставлять окна по мониторам',
+    'The browser storage is full: the window could not be opened': 'Хранилище браузера заполнено: окно не открылось',
+    'The whole tab in a new window': 'Всю вкладку в новом окне',
+    'This chart in a new window': 'Этот график в новом окне',
+    'Windows of one color show the same symbol: open a symbol in one — the others follow. Drawings are the same in all windows.': 'Окна одного цвета показывают одну бумагу: откройте бумагу в одном — остальные перейдут за ним. Рисунки во всех окнах общие.',
+  },
+  es: {
+    'And the interval': 'Y el intervalo',
+    'Not linked': 'Sin enlace',
+    'Place new windows on other monitors': 'Abrir las ventanas nuevas en otros monitores',
+    'The browser blocked the new window: allow pop-ups for this site': 'El navegador bloqueó la ventana: permita las ventanas emergentes para este sitio',
+    'The browser did not allow placing windows on monitors': 'El navegador no permitió colocar ventanas en los monitores',
+    'The browser storage is full: the window could not be opened': 'El almacenamiento del navegador está lleno: la ventana no se abrió',
+    'The whole tab in a new window': 'Toda la pestaña en una ventana nueva',
+    'This chart in a new window': 'Este gráfico en una ventana nueva',
+    'Windows of one color show the same symbol: open a symbol in one — the others follow. Drawings are the same in all windows.': 'Las ventanas de un mismo color muestran el mismo valor: abra un valor en una y las demás la siguen. Los dibujos son comunes a todas las ventanas.',
+  },
+  fr: {
+    'And the interval': 'Et l’intervalle',
+    'Not linked': 'Sans lien',
+    'Place new windows on other monitors': 'Ouvrir les nouvelles fenêtres sur d’autres écrans',
+    'The browser blocked the new window: allow pop-ups for this site': 'Le navigateur a bloqué la fenêtre : autorisez les fenêtres pop-up pour ce site',
+    'The browser did not allow placing windows on monitors': 'Le navigateur n’a pas autorisé le placement des fenêtres sur les écrans',
+    'The browser storage is full: the window could not be opened': 'Le stockage du navigateur est plein : la fenêtre ne s’est pas ouverte',
+    'The whole tab in a new window': 'Tout l’onglet dans une nouvelle fenêtre',
+    'This chart in a new window': 'Ce graphique dans une nouvelle fenêtre',
+    'Windows of one color show the same symbol: open a symbol in one — the others follow. Drawings are the same in all windows.': 'Les fenêtres d’une même couleur montrent le même titre : ouvrez un titre dans l’une, les autres suivent. Les dessins sont communs à toutes les fenêtres.',
+  },
+};

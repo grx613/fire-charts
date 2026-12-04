@@ -174,7 +174,8 @@ export function rowsOf(out, count) {
 }
 
 /**
- * One run of a script for an alert: { ok, rows, signals, ops, ms, error }.
+ * One run of a script for an alert: { ok, rows, signals, ops, ms, error, state? }
+ * (state — of a strategy, strategyState below).
  * The rows are one per bar given. More than SCRIPT_ALERT_LIMITS.bars bars
  * (the caller cuts them — ruleBars) and a run that fails (over the budget,
  * never above the budget of its language; a length the bars cannot give; the
@@ -198,7 +199,25 @@ export function runForAlert(script, values, bars, { budget, options = null } = {
   }
   const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
   if (!out?.ok) return { ok: false, rows: null, signals: null, ops: out?.ops || 0, ms, error: out?.errors?.[0] || { code: 'E_INTERNAL', message: 'Internal error', args: {} } };
-  return { ok: true, rows: rowsOf(out, list.length), signals: (out.alerts || []).map(signalOfRun), ops: out.ops || 0, ms, error: null };
+  const state = strategyState(out.strategy);
+  return { ok: true, rows: rowsOf(out, list.length), signals: (out.alerts || []).map(signalOfRun), ops: out.ops || 0, ms, error: null, ...(state ? { state } : {}) };
+}
+/** How many of the latest closed trades the state of a strategy run keeps. */
+export const STATE_TRADES = 8;
+/**
+ * The position of a strategy after a run, short enough to send between threads and compare:
+ * { open: [side, entryTime, entries] | null, trades: [[side, entryTime, exitTime], …] } — the
+ * latest STATE_TRADES closed trades, oldest first; null for a script that is not a strategy.
+ * Sizes are left out on purpose: a size in percent of equity depends on where the run began.
+ * A host that counts an alert on a window of bars that moves compares two such states to
+ * move the first bar of its window without changing what the strategy holds (docs/SCRIPT.md,
+ * "Where it is checked").
+ */
+export function strategyState(st) {
+  if (!st || typeof st !== 'object') return null;
+  const o = st.open;
+  const trades = Array.isArray(st.trades) ? st.trades.slice(-STATE_TRADES).map((t) => [t.side, t.entryTime, t.exitTime]) : [];
+  return { open: o ? [o.side, o.entryTime, Array.isArray(o.trades) ? o.trades.length : 1] : null, trades };
 }
 // A signal of a run, as the check reads it: the bars, the values, the texts per hit; a signal of the
 // compatible mode may add the frequency of every hit and the text it has before its bar closes
@@ -249,4 +268,15 @@ export function scriptSource(script, values, { key = '', memo = null, budget, on
 export function signalText(text, value, fmt = (v) => String(v)) {
   const t = typeof text === 'string' ? text : '';
   return t.replace(/\{value\}/g, () => (num(value) === null ? '—' : fmt(value)));
+}
+
+/**
+ * The text of a signal as a name, before it fired (the line list of the alert
+ * form, the list of alerts): there is no number yet, so a placeholder —
+ * `{value}` of our language, `{{close}}` of the compatible mode — becomes "…"
+ * instead of showing the raw template ("Breakout up: {value}" → "Breakout up: …").
+ */
+export function signalLabel(text) {
+  const t = typeof text === 'string' ? text : '';
+  return t.replace(/\{\{[^{}]{0,80}\}\}|\{value\}/g, '…').replace(/\s+/g, ' ').trim();
 }

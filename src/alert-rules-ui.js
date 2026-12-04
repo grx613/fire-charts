@@ -15,7 +15,8 @@
 //   { id, ref, tf, rule, every, intra, note, on, fired, ended, script?, why?, repeat? }
 // tf — the interval it is counted on (the interval of the chart it was set
 // on); every — fires every time, not once; intra — counts the bar still in
-// progress; fired / ended — time in ms once it triggered or was taken off.
+// progress; repeat — with both, the bar in progress fires again about once a
+// minute while the rule holds, until the bar closes; fired / ended — time in ms once it triggered or was taken off.
 // An alert on the user's own script (a line of it or one of its alert()
 // signals) has `script` — { lang, id, name, f, p }: the copy the host keeps
 // (f — fingerprint of its text, p — the input values) — and `why` when the
@@ -26,7 +27,12 @@ import * as R from './alert-rules.js';
 import * as S from './script-alerts.js';
 import { INTERVALS } from './calc.js';
 import { sameFigure } from './features/alerts.js';
+import { channelEnds } from './features/channels.js';
+import { bandOf } from './linegeo.js';
+import { levelsOf } from './draw-style.js';
+import { PITCHFORK_DEFAULT_LEVELS } from './features/pitchforks.tools.js';
 import strings from './alert-rules.i18n.js';
+import { cleanSound } from './sounds.js';
 
 export { strings };
 /** Chart types an indicator is counted on the way the chart draws it. */
@@ -58,15 +64,60 @@ export function cleanRuleAlert(raw, ref = '') {
   if (script) out.script = script;
   if (typeof raw.why === 'string' && raw.why) out.why = SCRIPT_WHY.includes(raw.why) ? raw.why : 'run';
   if (raw.repeat) out.repeat = true;
+  if (cleanSound(raw.snd)) out.snd = cleanSound(raw.snd);
+  // "Delete after it triggers": only an alert that fires once can have it
+  if (raw.autoDelete === true && !out.every && !out.repeat) out.autoDelete = true;
   return out;
 }
 
-/** A drawing as a rule sees it: the name and as many points as the tool has. */
+/**
+ * A drawing as a rule sees it: the name and as many points as the tool has;
+ * a channel — also the sides it goes on to, from its settings (s.l, s.r) or
+ * the text of the drawing (features/channels.js): l = 1 — on to the left,
+ * r = 0 — not on to the right.
+ */
 export function figureOf(drawing) {
   const def = Object.hasOwn(R.FIGURES, drawing?.n) ? R.FIGURES[drawing.n] : null;
   const p = Array.isArray(drawing?.p) ? drawing.p.slice(0, def?.points || 0).map((pt) => [pt?.[0] ?? null, pt?.[1] ?? null]) : [];
-  return def && p.length === def.points ? { n: drawing.n, p } : null;
+  if (!def || p.length !== def.points) return null;
+  const fig = { n: drawing.n, p };
+  if (def.ends) {
+    // The sides: the common settings of a drawing (s.l, s.r — the channels of features/trendtools.js,
+    // the rectangle), else the text of a channel of features/channels.js ('l=1;r=0'); by default —
+    // the tool's own (R.endsDefault: a channel on to the right, a rectangle — neither)
+    const [l0, r0] = R.endsDefault(def);
+    const ends = Array.isArray(def.ends) ? { left: l0 === 1, right: r0 === 1 } : channelEnds(drawing.t);
+    const left = drawing.s?.l === 1 || (drawing.s?.l === undefined && ends.left);
+    const right = drawing.s?.r === 1 || (drawing.s?.r === undefined && ends.right);
+    if (left !== (l0 === 1)) fig.l = left ? 1 : 0;
+    if (right !== (r0 === 1)) fig.r = right ? 1 : 0;
+  }
+  // A pitchfork: the band is between the tines of the outermost level it shows (its window
+  // "Levels", or the defaults); no level shown — only the median, nothing for an alert
+  if (def.levels) {
+    const k = outerLevel(drawing.s);
+    if (k === null) return null;
+    if (k !== 1) fig.k = k;
+  }
+  return fig;
 }
+/** The outermost level a pitchfork shows: its levels (s.lv, s.rv) or the defaults; null — none shown. */
+export function outerLevel(s) {
+  const shown = levelsOf(s, PITCHFORK_DEFAULT_LEVELS).filter((x) => x.on && Number.isFinite(x.v) && x.v > 0).map((x) => x.v);
+  return shown.length ? Math.round(Math.max(...shown) * 1e6) / 1e6 : null;
+}
+/** The sides of a channel the alert watches and the drawing shows are the same (other drawings: always). */
+// Which indicator the form opens with when none is picked (the bell of the toolbar, not that of a
+// legend): the user's own script if one stands on the chart — the last one, with signals first —
+// since that is what an alert is most often for; otherwise the first indicator
+export function defaultPick(inds) {
+  const at = (ok) => inds.findLastIndex((x) => x?.script && ok(x));
+  const sig = at((x) => x.signals?.length);
+  return sig >= 0 ? sig : Math.max(0, at(() => true));
+}
+export const sameEnds = (fig, drawing) => !R.FIGURES[fig?.n]?.ends || R.reachOf(fig) === R.reachOf(figureOf(drawing) || {});
+/** The level of a pitchfork's band the alert watches is the one the drawing shows (other drawings: always). */
+export const sameLevel = (fig, drawing) => !R.FIGURES[fig?.n]?.levels || (figureOf(drawing) !== null && (fig.k ?? 1) === (figureOf(drawing)?.k ?? 1));
 /**
  * What happened to the drawings an alert may stand on, between two saved lists
  * of a symbol: [{ from, to }] — `from` is a drawing that is no longer there,
@@ -100,7 +151,8 @@ export function shortNumber(v) {
 /**
  * Where the mark of an alert on a drawing goes, in pixels of the pane: the
  * lines to draw and the place of the bell. `c` — the points of the figure on
- * screen, `def` — its entry in FIGURES, width / height — the pane. A linked
+ * screen, `def` — its entry in FIGURES and its `name` (with the `reach` of this very drawing
+ * for a channel: R.reachOf), width / height — the pane. A linked
  * drawing is on the chart itself, so only what it does not show is drawn: the
  * continuation of a segment. An alert whose drawing is gone is drawn whole.
  */
@@ -113,10 +165,26 @@ export function pathFigures(def, c, width, height, linked = false) {
   const edge = width - (width >= 460 ? 150 : 24);
   if (def.box) {
     if (c.length < 2) return { lines, bell };
-    const [x0, x1] = [Math.min(c[0].x, c[1].x), Math.max(c[0].x, c[1].x)];
+    // A rectangle extended to the left or to the right (its `reach`, R.reachOf) goes on to that edge
+    const lo = Math.min(c[0].x, c[1].x);
+    const hi = Math.max(c[0].x, c[1].x);
+    const x0 = def.reach === 'all' || def.reach === 'left' ? Math.min(0, lo) : lo;
+    const x1 = def.reach === 'all' || def.reach === 'right' ? Math.max(width, hi) : hi;
     const [y0, y1] = [Math.min(c[0].y, c[1].y), Math.max(c[0].y, c[1].y)];
     if (!linked) lines.push([{ x: x0, y: y0 }, { x: x1, y: y0 }], [{ x: x1, y: y0 }, { x: x1, y: y1 }], [{ x: x1, y: y1 }, { x: x0, y: y1 }], [{ x: x0, y: y1 }, { x: x0, y: y0 }]);
     bell = { x: Math.min(edge, x1 - 11), y: y0 };
+  } else if (def.pair) {
+    // Two borders of linegeo.js: a pitchfork's outer tines, the lines of a flat or a disjoint channel
+    const segs = c.length >= def.points ? bandOf(def.name, c, def.k ?? 1) : null;
+    if (!segs || segs.some((s) => s.a.x === s.b.x)) return { lines, bell };
+    const lo = Math.min(...segs.map((s) => Math.min(s.a.x, s.b.x)));
+    const hi = Math.max(...segs.map((s) => Math.max(s.a.x, s.b.x)));
+    const from = def.reach === 'right' || def.reach === 'span' ? lo : 0;
+    const to = def.reach === 'left' || def.reach === 'span' ? hi : width;
+    const at = (s, x) => s.a.y + ((s.b.y - s.a.y) / (s.b.x - s.a.x)) * (x - s.a.x);
+    if (!linked) for (const s of segs) lines.push([{ x: clampX(from), y: at(s, clampX(from)) }, { x: clampX(to), y: at(s, clampX(to)) }]);
+    const bx = Math.min(edge, clampX(to) - 11);
+    bell = { x: bx, y: Math.min(...segs.map((s) => at(s, bx))) };
   } else if (def.flat) {
     const y = c[0].y;
     let from = 0;
@@ -137,7 +205,11 @@ export function pathFigures(def, c, width, height, linked = false) {
     let from = 0;
     let to = width;
     if (def.reach === 'right') from = Math.min(c[0].x, c[1].x);
-    else if (def.reach === 'ray') {
+    else if (def.reach === 'left') to = Math.max(c[0].x, c[1].x);
+    else if (def.reach === 'span') {
+      from = Math.min(c[0].x, c[1].x);
+      to = Math.max(c[0].x, c[1].x);
+    } else if (def.reach === 'ray') {
       if (c[1].x > c[0].x) from = c[0].x;
       else to = c[0].x;
     }
@@ -150,8 +222,10 @@ export function pathFigures(def, c, width, height, linked = false) {
       if (c.length < 3) return { lines, bell };
       const d = c[2].y - at(c[2].x);
       const shifts = def.mirror ? [-Math.abs(d), Math.abs(d)] : [Math.min(0, d), Math.max(0, d)];
-      if (!linked) for (const s of shifts) lines.push([{ x: 0, y: at(0, s) }, { x: width, y: at(width, s) }]);
-      bell = { x: edge, y: at(edge, shifts[0]) };
+      // A channel is watched as far as it is drawn (its sides: features/channels.js)
+      if (!linked) for (const s of shifts) lines.push([{ x: clampX(from), y: at(clampX(from), s) }, { x: clampX(to), y: at(clampX(to), s) }]);
+      const bx = Math.min(edge, clampX(to) - 11);
+      bell = { x: bx, y: at(bx, shifts[0]) };
     }
   }
   if (bell && !(bell.y >= 9 && bell.y <= height - 9 && bell.x >= 9)) bell = null;
@@ -165,7 +239,7 @@ export const css = `
 .fc-alerts-form { display: flex; flex-direction: column; gap: 6px; }
 .fc-alerts-form .fc-in { margin: 0; min-width: 0; }
 .fc-alerts-f { display: grid; grid-template-columns: 110px 1fr; align-items: center; gap: 8px; }
-.fc-alerts-f[hidden], .fc-alerts-range[hidden] { display: none; }
+.fc-alerts-f[hidden], .fc-alerts-range[hidden], .fc-alerts-auto[hidden] { display: none; }
 .fc-alerts-f > span { color: var(--fc-muted); }
 .fc-alerts-range { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .fc-alerts-range .fc-alerts-f { grid-template-columns: auto 1fr; }
@@ -247,7 +321,9 @@ export function setupRules(ctx, base) {
   async function create(cell, spec) {
     const ref = cell.st.ref;
     try {
-      const made = cleanRuleAlert(await base.api.create({ ref, ...spec }), ref);
+      // A new alert gets the sound this browser chose for new ones (features/alerts.js)
+      const snd = base.newAlertSound?.();
+      const made = cleanRuleAlert(await base.api.create({ ref, ...spec, ...(snd ? { snd } : {}) }), ref);
       if (!made) throw new Error('alert');
       put(ref, [...entryOf(ref).rules.filter((x) => String(x?.id) !== made.id), made]);
       toast(`${T('Alert added')}: ${base.symOf(cell)} · ${tfName(made.tf)} · ${describe(made.rule)}`);
@@ -258,13 +334,15 @@ export function setupRules(ctx, base) {
       return null;
     }
   }
-  async function change(a, patch) {
+  // onFail(err) — the caller decides what a refusal means (a channel switched past the price); otherwise a message
+  async function change(a, patch, { onFail = null } = {}) {
     try {
       const got = cleanRuleAlert(await base.api.update(a.id, patch, { ...a }), a.ref);
       if (!got) throw new Error('alert');
       const next = entryOf(a.ref).rules.map((x) => (String(x?.id) === a.id ? got : x));
       // Only the place of the drawing changed: the mark follows without a redraw of the chart's alerts
-      if (Object.keys(patch).length === 1 && patch.rule && got.rule.t === 'draw' && Boolean(got.rule.log) === Boolean(a.rule.log) && moveMarks(got)) {
+      // (a channel whose sides changed is drawn anew: its mark knows how far it goes)
+      if (Object.keys(patch).length === 1 && patch.rule && got.rule.t === 'draw' && Boolean(got.rule.log) === Boolean(a.rule.log) && R.reachOf(got.rule.fig) === R.reachOf(a.rule.fig) && moveMarks(got)) {
         entryOf(a.ref).rules = next;
         cache.delete(a.ref);
         base.sync();
@@ -272,6 +350,7 @@ export function setupRules(ctx, base) {
       ctx.emit('alerts:update', { ...got });
       return got;
     } catch (err) {
+      if (onFail) return onFail(err);
       toast(failText(err, T('Could not save the alert')), { err: true });
       return null;
     }
@@ -294,10 +373,11 @@ export function setupRules(ctx, base) {
   const sideName = (o) => (o.k === 'price' ? T('Price') : R.operandLabel(o));
   // The condition in words: "Trend line: price crosses the line upward", "RSI 14 crosses above 70"
   // A signal of a script by its text, or by its number when it has none
-  const signalName = (text, i) => (text === 'alert()' ? T('any alert() call') : text === 'strategy' ? T('order fills of the strategy') : text ? fill(T('signal “{text}”'), { text }) : fill(T('signal {n}'), { n: i + 1 }));
+  // A signal is named by its text without the raw placeholder: no number before it fires (S.signalLabel)
+  const signalName = (text, i) => (text === 'alert()' ? T('any alert() call') : text === 'strategy' ? T('order fills of the strategy') : S.signalLabel(text) ? fill(T('signal “{text}”'), { text: S.signalLabel(text) }) : fill(T('signal {n}'), { n: i + 1 }));
   // A signal in the list of the form: a Pine Script one by its kind — alertcondition() by its title, all the alert()
   // calls together, the fills of a strategy (compat/alerts.js)
-  const signalTitle = (sg) => (sg.kind === 'calls' ? T('Any alert() call') : sg.kind === 'fills' ? T('Order fills of the strategy') : sg.title || sg.text || fill(T('signal {n}'), { n: sg.i + 1 }));
+  const signalTitle = (sg) => (sg.kind === 'calls' ? T('Any alert() call') : sg.kind === 'fills' ? T('Order fills of the strategy') : S.signalLabel(sg.title) || S.signalLabel(sg.text) || fill(T('signal {n}'), { n: sg.i + 1 }));
   function describe(rule) {
     if (rule.t === 'draw') {
       const phrase = { up: T('price crosses the line upward'), down: T('price crosses the line downward'), any: T('price crosses the line'), enter: T('price moves inside'), exit: T('price moves outside'), exitUp: T('price breaks out upward'), exitDown: T('price breaks out downward') }[rule.op];
@@ -324,7 +404,7 @@ export function setupRules(ctx, base) {
       lost: T('the copy of the script is lost'),
       data: T('the script reads a symbol or an interval we do not have'),
     })[why] || T('the script stopped counting');
-  const modes = (a) => [a.every ? T('every time') : '', a.intra ? T('within the bar') : ''].filter(Boolean);
+  const modes = (a) => [a.repeat ? T('every minute') : a.every ? T('every time') : '', a.intra ? T('within the bar') : ''].filter(Boolean);
 
   // ---------------------------------------------------------------- forms
   const field = (label, control) => {
@@ -364,8 +444,10 @@ export function setupRules(ctx, base) {
     return `${String(local.getDate()).padStart(2, '0')}.${String(local.getMonth() + 1).padStart(2, '0')} ${String(local.getHours()).padStart(2, '0')}:${String(local.getMinutes()).padStart(2, '0')}`;
   };
   // What every form ends with: how often, on which bar, a note, what the rule would have done, the button
+  // "Every minute" (2) is "every time" and "within the bar" at once: the bar in progress rings again
+  // about once a minute while the rule holds, until it closes — for those who may miss one sound
   function tail(box, cell, getRule, { every = false, intra = false, note = '', submit = T('Add alert') } = {}) {
-    const everySel = select([['0', T('Once')], ['1', T('Every time (at most once per bar)')]], every ? '1' : '0');
+    const everySel = select([['0', T('Once')], ['1', T('Every time (at most once per bar)')], ['2', T('Every minute while it holds, until the bar closes')]], every ? '1' : '0');
     const intraSel = select([['0', T('When the bar closes')], ['1', T('Within the bar')]], intra ? '1' : '0');
     const everyRow = field(T('Trigger'), everySel);
     const intraRow = field(T('Count it'), intraSel);
@@ -377,10 +459,27 @@ export function setupRules(ctx, base) {
     noteIn.value = note;
     noteIn.placeholder = T('Note (optional)');
     noteIn.setAttribute('aria-label', T('Note (optional)'));
+    // "Delete after it triggers" — only for "Once"; the choice of this browser, shared with the price alerts (features/alerts.js)
+    const autoRow = ui.el('label', 'fc-alerts-auto');
+    const autoBox = ui.el('input');
+    autoBox.type = 'checkbox';
+    autoBox.checked = base.autoDeletePref ? base.autoDeletePref() : true;
+    autoBox.addEventListener('change', () => base.setAutoDeletePref?.(autoBox.checked));
+    autoRow.append(autoBox, ui.el('span', '', ui.esc(T('Delete after it triggers'))));
+    autoRow.title = T('The alert fires once, sends the notification and leaves the chart');
     const info = ui.el('p', 'fc-alerts-msg fc-alerts-info');
     const go = ui.btn('fc-tb fc-alerts-add', ui.esc(submit));
     go.type = 'submit';
-    box.append(everyRow, intraRow, noteIn, info, go);
+    box.append(everyRow, intraRow, autoRow, noteIn, info, go);
+    // With "every minute" the bar in progress is counted anyway: the second choice has nothing to choose
+    const onceOnly = () => !fixed && everySel.value === '0';
+    const syncRows = () => {
+      everyRow.hidden = Boolean(fixed);
+      intraRow.hidden = Boolean(fixed) || everySel.value === '2';
+      autoRow.hidden = !onceOnly();
+    };
+    everySel.addEventListener('change', syncRows);
+    autoRow.hidden = !onceOnly();
     // "Now" and "what it would have done on the bars of the chart" — by the very functions a server checks with
     const refresh = () => {
       const { rule, error, source = null, explain = null } = getRule();
@@ -403,6 +502,8 @@ export function setupRules(ctx, base) {
           // an indicator with odd parameters may fail on these bars: the form still works, the host has the last word
         }
         if (rule.t === 'draw' && rule.fig.n === 'segment') lines.push(T('A trend line is watched along its continuation to the right too'));
+        // A channel is watched as far as it is drawn: its sides are switched on the bar of the drawing
+        else if (rule.t === 'draw' && R.FIGURES[rule.fig.n]?.ends && !R.FIGURES[rule.fig.n]?.box) lines.push(['all', 'right'].includes(R.reachOf(rule.fig)) ? T('The channel is watched along its continuation to the right') : T('The channel is watched up to its right end: “Extend right” on the bar of the drawing watches its continuation'));
         if (fixed) lines.push(fixed.text);
       } else if (error) lines.push(error);
       info.textContent = lines.join(' · ');
@@ -411,14 +512,21 @@ export function setupRules(ctx, base) {
     // modes — { every, intra, repeat } a script's signal fixes, or null (the user chooses); text — what to say about it
     const setFixed = (modes, text = '') => {
       fixed = modes ? { ...modes, text } : null;
-      everyRow.hidden = Boolean(fixed);
-      intraRow.hidden = Boolean(fixed);
+      syncRows();
     };
     const setModes = ({ every: e, intra: i } = {}) => {
       if (typeof e === 'boolean') everySel.value = e ? '1' : '0';
       if (typeof i === 'boolean') intraSel.value = i ? '1' : '0';
+      syncRows();
     };
-    return { refresh, setFixed, setModes, spec: () => ({ every: fixed ? fixed.every : everySel.value === '1', intra: fixed ? fixed.intra : intraSel.value === '1', note: cleanNote(noteIn.value) }), go };
+    // A script's signal with its own frequency: the host takes the modes from the script
+    const spec = () => {
+      const note = cleanNote(noteIn.value);
+      if (fixed) return { every: fixed.every, intra: fixed.intra, note };
+      const repeat = everySel.value === '2';
+      return { every: everySel.value !== '0', intra: repeat || intraSel.value === '1', ...(repeat ? { repeat: true } : {}), ...(onceOnly() && autoBox.checked ? { autoDelete: true } : {}), note };
+    };
+    return { refresh, setFixed, setModes, spec, go };
   }
 
   // Indicators of the chart an alert can be set on: the engine's, the library's own and the
@@ -459,7 +567,9 @@ export function setupRules(ctx, base) {
       nothing: T('The script has no lines or signals to set an alert on'),
     })[why] || T('Fix the errors in the script first');
 
-  function openIndicator(cell, picked = null) {
+  // `preset` — a rule to fill the form with (the signals of an indicator, features/signals.js): the
+  // indicator, its line, the condition and what it is compared with; the user still presses "Create"
+  function openIndicator(cell, picked = null, preset = null) {
     if (!cell || !allowed(cell)) return;
     const { list: inds, skipped } = alertable(cell);
     if (picked && skipped.has(picked.name)) return toast(scriptDenied(skipped.get(picked.name)), { err: true });
@@ -469,7 +579,7 @@ export function setupRules(ctx, base) {
     ui.openDialog('fc-alerts-rule', (box) => {
       box.appendChild(ui.el('div', 'fc-alerts-h', `<b>${ui.esc(T('Alert on an indicator'))}</b><span>${ui.esc(`${base.symOf(cell)} · ${tfName(cell.st.tf)}`)}</span>`));
       const form = ui.el('form', 'fc-alerts-form');
-      const start = picked ? inds.findIndex((x) => x.n === picked.name && (x.script || x.p.join(',') === R.indicatorParams(picked.name, picked.calcParams).join(','))) : 0;
+      const start = picked ? inds.findIndex((x) => x.n === picked.name && (x.script || x.p.join(',') === R.indicatorParams(picked.name, picked.calcParams).join(','))) : defaultPick(inds);
       // A script goes by its title (user text: set as text, not markup)
       const label = (x) => `${x.script ? x.script.title : x.n}${x.p.length ? ` (${x.p.join(', ')})` : ''}`;
       const indSel = select(inds.map((x, i) => [String(i), label(x)]), String(Math.max(0, start)));
@@ -593,7 +703,26 @@ export function setupRules(ctx, base) {
       end = tail(form, cell, getRule);
       syncLines();
       syncRows(true);
+      if (preset) usePreset(R.cleanRule(preset));
       end.refresh();
+      function usePreset(rule) {
+        if (rule?.t !== 'ind') return;
+        const i = Number(indSel.value);
+        const pick = (sel, v) => {
+          if ([...sel.children].some((o) => o.value === v)) sel.value = v;
+        };
+        pick(lineSel, rule.a.k === 'price' ? 'price' : rule.a.l);
+        pick(opSel, rule.op);
+        syncRows();
+        if (rule.op === 'enter' || rule.op === 'exit') {
+          loIn.value = String(rule.lo);
+          hiIn.value = String(rule.hi);
+          return;
+        }
+        pick(withSel, rule.b.k === 'num' ? 'num' : rule.b.k === 'price' ? 'price' : `${i}:${rule.b.l}`);
+        syncRows();
+        if (rule.b.k === 'num') valueIn.value = String(rule.b.v);
+      }
       indSel.addEventListener('change', () => {
         syncLines();
         syncRows(true);
@@ -715,7 +844,10 @@ export function setupRules(ctx, base) {
       });
       const sw = ui.btn('fc-ib', a.on ? base.ICON.pause : base.ICON.play, a.on ? T('Pause') : T('Resume'));
       sw.addEventListener('click', () => change(a, { on: !a.on }));
-      row.append(edit, sw);
+      // The sound of the alert — the list of the alerts module
+      const snd = base.pickSound ? ui.btn('fc-ib', base.silent(a) ? base.ICON.mute : base.ICON.sound, `${ctx.T('Sound')}: ${base.soundName(a.snd)}`) : null;
+      snd?.addEventListener('click', () => base.pickSound(snd, a, (k) => change(a, { snd: k })));
+      row.append(...[edit, snd, sw].filter(Boolean));
     }
     const del = ui.btn('fc-ib', ui.icons.trash, T('Delete'));
     del.addEventListener('click', async () => {
@@ -750,7 +882,7 @@ export function setupRules(ctx, base) {
         const d = overlay.extendData || {};
         const def = R.FIGURES[d.fig];
         if (!def || !coordinates.length) return [];
-        const { lines, bell } = pathFigures(def, coordinates, bounding.width, bounding.height, Boolean(d.linked));
+        const { lines, bell } = pathFigures({ ...def, name: d.fig, ...(d.k ? { k: d.k } : {}), ...(d.reach ? { reach: d.reach } : {}) }, coordinates, bounding.width, bounding.height, Boolean(d.linked));
         const figures = lines.map((coords) => ({ type: 'line', ignoreEvent: true, attrs: { coordinates: coords }, styles: { style: 'dashed', color: d.color, size: 1, dashedValue: d.kind === 'done' ? [2, 4] : [6, 4] } }));
         // A small chart of a many-chart layout keeps the lines and drops the bells: they would cover the candles
         if (bell && !smallPane(bounding)) badge(figures, d, bell);
@@ -797,7 +929,7 @@ export function setupRules(ctx, base) {
         // An alert whose drawing is still on the chart shows only what the drawing does not: the bell and
         // the continuation of a segment. Without its drawing the alert is drawn whole — it must not hang unseen
         const linked = drawingsOf(a.ref).some((d) => d.n === a.rule.fig.n);
-        keep(a, cell.chart.createOverlay({ name: PATH, groupId: base.GROUP, lock: true, points: pointsOf(a.rule.fig), extendData: { ...data, fig: a.rule.fig.n, linked: linked && drawingsOf(a.ref).some((d) => sameFigure(a.rule.fig, d)) }, onRightClick: (e) => e.preventDefault?.() }));
+        keep(a, cell.chart.createOverlay({ name: PATH, groupId: base.GROUP, lock: true, points: pointsOf(a.rule.fig), extendData: { ...data, fig: a.rule.fig.n, k: a.rule.fig.k, reach: R.reachOf(a.rule.fig), linked: linked && drawingsOf(a.ref).some((d) => sameFigure(a.rule.fig, d)) }, onRightClick: (e) => e.preventDefault?.() }));
       } else if (a.rule.a?.k === 'ind' || a.rule.a?.k === 'fcs') {
         // A level in the pane of the indicator: the number it is compared with, or the borders of the range.
         // A line of a script — in the pane of that script with the same values
@@ -827,7 +959,35 @@ export function setupRules(ctx, base) {
         else if (await drop(a, true)) removed++;
       }
     }
+    // The sides of a channel were switched (features/channels.js), or the levels of a pitchfork, its
+    // points are the same: its alerts watch what is drawn now. A channel that no longer reaches the price
+    // (no continuation to the right, its end in the past) takes its alerts off — the host refuses such a
+    // rule and would end it anyway; a pitchfork that shows no level any more — too
+    let past = 0;
+    let pastBox = 0;
+    for (const a of listOf(ref).filter((x) => live(x) && x.rule.t === 'draw' && (R.FIGURES[x.rule.fig?.n]?.ends || R.FIGURES[x.rule.fig?.n]?.levels))) {
+      const same = (diff.next || []).filter((d) => sameFigure(a.rule.fig, d));
+      if (!same.length || same.some((d) => sameEnds(a.rule.fig, d) && sameLevel(a.rule.fig, d))) continue;
+      const fig = figureOf(same[0]);
+      if (!fig) {
+        if (await drop(a, true)) removed++;
+        continue;
+      }
+      await change(a, { rule: { ...a.rule, fig } }, {
+        onFail: async (err) => {
+          if (err?.code === 'ended' && (await drop(a, true))) {
+            // A rectangle is not a channel: the toast names what was drawn
+            if (R.FIGURES[a.rule.fig?.n]?.box) pastBox++;
+            else past++;
+          }
+          else toast(failText(err, T('Could not save the alert')), { err: true });
+          return null;
+        },
+      });
+    }
     if (removed) toast(T('The alert was removed with its drawing'));
+    if (past) toast(T('The alert was removed: without its continuation to the right the channel is entirely in the past'));
+    if (pastBox) toast(T('The alert was removed: without its continuation to the right the rectangle is entirely in the past'));
   }
 
   // The scale of the chart changed: a line on a logarithmic scale is another line. The alerts of the

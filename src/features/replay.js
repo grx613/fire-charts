@@ -13,7 +13,10 @@
 // a bar is shown once it is complete by that moment. The active chart drives:
 // one step is one of its bars. A chart with a longer interval shows its open
 // bar rebuilt from complete bars of a shorter interval of the same symbol, so
-// a week that is half over looks the way it looked on that day.
+// a week that is half over looks the way it looked on that day. Bars of days
+// and longer carry the exchange date, so on such a chart the moment is read on
+// the exchange's clock (wallOf): Sydney's day opens at 23:00 UTC of the day
+// before and is over at Sydney's midnight.
 //
 // The user's drawings follow the same rule: a drawing that was there before
 // the replay and stands entirely on later candles is kept out of sight until
@@ -28,7 +31,7 @@
 // toStart, setSpeed, state } (docs/API.md). The mode is not saved: after a
 // page reload the chart is live again, and nothing stored is touched.
 import strings from './replay.i18n.js';
-import { parseTf, tfBarEnd, tfDaily, tfMs } from '../intervals.js';
+import { parseTf, tfBarEnd, tfDaily, tfMs, zoneOffset } from '../intervals.js';
 
 // ---------------------------------------------------------------- pure helpers
 const MINUTE = 60_000;
@@ -63,6 +66,22 @@ export function barEnd(timestamp, tf) {
   if (tf !== '1mo') return timestamp + spanOf(tf);
   const d = new Date(timestamp);
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+}
+
+/**
+ * The replay moment on the time line of a chart. Intraday bars are stamped
+ * with the real moment they open, bars of days, weeks and months with the
+ * exchange date (midnight UTC of that date). On such a chart the moment is
+ * compared on the wall clock of the exchange (`tz` of the symbol's session):
+ * the trading day of an exchange that opens before midnight UTC (Sydney:
+ * 23:00 UTC of the day before) starts with its first hour, and it is over at
+ * the exchange's midnight. Without a zone (crypto, instruments) — UTC.
+ */
+export const wallOf = (until, tf, tz) => (tz && tfDaily(tf) && Number.isFinite(until) ? until + zoneOffset(tz, until) : until);
+/** The real moment of a time on the time line of a chart: the inverse of wallOf. */
+export function realOf(t, tf, tz) {
+  if (!tz || !tfDaily(tf) || !Number.isFinite(t)) return t;
+  return t - zoneOffset(tz, t - zoneOffset(tz, t));
 }
 
 // A bar is complete at `until` when its period is over, or when the next bar
@@ -298,6 +317,10 @@ export default {
     const veils = new WeakMap();
     const reloaded = new WeakMap();
     const keyOf = (cell) => `${cell.st.ref}|${cell.st.tf}`;
+    // The replay moment is real; bars of days and longer are compared on the exchange's clock (wallOf)
+    const tzOf = (cell) => (typeof cell?.info?.session?.tz === 'string' && cell.info.session.tz) || null;
+    const W = (cell, t, tf = cell?.st.tf) => wallOf(t, tf, tzOf(cell));
+    const real = (cell, t, tf = cell?.st.tf) => realOf(t, tf, tzOf(cell));
     const on = () => mode === 'on' && ses.tab === ctx.tab()?.id;
     const stale = (cell, R) => states.get(cell) !== R || !on();
 
@@ -306,21 +329,21 @@ export default {
       if (!on() || phase !== 'init') return undefined;
       const R = states.get(cell);
       if (R) R.req = ses.until;
-      return { ...req, before: ses.until };
+      return { ...req, before: W(cell, ses.until) };
     });
     ctx.filter('bars', (bars, cell, phase) => {
       if (!on()) return undefined;
       const R = states.get(cell);
       const until = R?.req ?? ses.until;
       if (R && phase === 'init') R.at = until;
-      return cut(bars, cell.st.tf, until).shown;
+      return cut(bars, cell.st.tf, W(cell, until)).shown;
     });
     ctx.filter('poll', () => (on() ? false : undefined));
     ctx.filter('tick', () => (on() ? null : undefined));
     // The questions other modules ask: where does the shown time end on this
     // chart, and which of these bars (of any symbol) may be shown?
     ctx.filter('replay:until', (value) => (on() ? ses.until : value));
-    ctx.filter('replay:bars', (bars, cell, tf) => (on() && Array.isArray(bars) ? cut(bars, tf || cell?.st.tf, ses.until).shown : undefined));
+    ctx.filter('replay:bars', (bars, cell, tf) => (on() && Array.isArray(bars) ? cut(bars, tf || cell?.st.tf, W(cell, ses.until, tf || cell?.st.tf)).shown : undefined));
 
     // ------------------------------------------------ drawings from the future
     // ref → keys of the drawings the symbol had when the replay reached it: only
@@ -333,7 +356,7 @@ export default {
     // Drawings the last pass kept out of sight: with none, a step forward has nothing to reveal
     let hid = 0;
     ctx.filter('drawing:show', (show, cell, d) => {
-      if (!on() || !remember(cell.st.ref).has(drawingKey(d)) || !drawingAhead(d, ses.until)) return undefined;
+      if (!on() || !remember(cell.st.ref).has(drawingKey(d)) || !drawingAhead(d, W(cell, ses.until))) return undefined;
       hid++;
       return false;
     });
@@ -385,15 +408,15 @@ export default {
         let added = 0;
         if (R.cursor === null) {
           if (R.seed) {
-            R.future = cut(R.seed.bars, tf, R.at).hidden;
+            R.future = cut(R.seed.bars, tf, W(cell, R.at)).hidden;
             R.cursor = R.seed.cursor;
             R.done = R.seed.done;
             added = R.future.length;
-          } else R.cursor = bufferStart(R.at, tf);
+          } else R.cursor = bufferStart(W(cell, R.at), tf);
           R.seed = null;
         }
         let empty = 0;
-        while (!R.done && R.future.length < LOW && empty < EMPTY_MAX && (force || R.cursor < windowEnd(ses.until, tf, LIMIT))) {
+        while (!R.done && R.future.length < LOW && empty < EMPTY_MAX && (force || R.cursor < windowEnd(W(cell, ses.until), tf, LIMIT))) {
           const from = R.cursor;
           const to = windowEnd(from, tf, LIMIT);
           const got = await ctx.fetchBars(cell.st.ref, tf, { before: to, limit: LIMIT });
@@ -401,11 +424,11 @@ export default {
           const last = R.future.length ? R.future[R.future.length - 1].timestamp : -Infinity;
           const fresh = got.bars.filter((b) => b.timestamp >= from && b.timestamp > last);
           const before = R.future.length;
-          R.future = cut(R.future.concat(fresh), tf, R.at).hidden;
+          R.future = cut(R.future.concat(fresh), tf, W(cell, R.at)).hidden;
           added += Math.max(0, R.future.length - before);
           R.cursor = to;
           // The window reached the present: there is nothing after it
-          if (to > Date.now()) R.done = true;
+          if (to > W(cell, Date.now())) R.done = true;
           empty = fresh.length ? 0 : empty + 1;
         }
         return added;
@@ -418,7 +441,7 @@ export default {
         });
       return R.loading;
     }
-    const canFill = (cell, R) => !R.done && !R.loading && R.future.length < LOW && R.cursor < windowEnd(ses.until, cell.st.tf, LIMIT);
+    const canFill = (cell, R) => !R.done && !R.loading && R.future.length < LOW && R.cursor < windowEnd(W(cell, ses.until), cell.st.tf, LIMIT);
 
     function feed(cell, bar) {
       if (!ctx.pushBar(cell, bar)) return false;
@@ -438,7 +461,7 @@ export default {
       if (!R.ready || R.at === null || R.cursor === null) return;
       const until = ses.until;
       if (until < R.at) return; // moving back always goes through a reload
-      const part = cut(R.future, cell.st.tf, until);
+      const part = cut(R.future, cell.st.tf, W(cell, until));
       if (part.shown.length > BULK) return void bulk(cell, R, part.hidden);
       R.future = part.hidden;
       R.at = until;
@@ -476,7 +499,7 @@ export default {
     // interval it is merged from complete bars of a shorter one
     async function paintOpen(cell, R) {
       const src = R.future[0];
-      if (!src || src.timestamp >= ses.until) return;
+      if (!src || src.timestamp >= W(cell, ses.until)) return;
       const tf = cell.st.tf;
       const from = src.timestamp;
       if (R.fine?.from !== from) {
@@ -484,10 +507,13 @@ export default {
         const fine = (R.fine = { from, tf: fineTf, bars: fineTf ? null : [], wait: null });
         R.openN = 0;
         if (fineTf) {
-          const to = Math.min(barEnd(from, tf), R.future.length > 1 ? R.future[1].timestamp : Infinity);
-          fine.wait = ctx.fetchBars(cell.st.ref, fineTf, { before: to, limit: Math.min(LIMIT, Math.ceil((to - from) / spanOf(fineTf)) + 2) }).then(
+          const end = Math.min(barEnd(from, tf), R.future.length > 1 ? R.future[1].timestamp : Infinity);
+          // Intraday bars of the period: from the exchange's midnight of its first date, real time
+          const lo = tfDaily(fineTf) ? from : real(cell, from, tf);
+          const hi = tfDaily(fineTf) ? end : real(cell, end, tf);
+          fine.wait = ctx.fetchBars(cell.st.ref, fineTf, { before: hi, limit: Math.min(LIMIT, Math.ceil((hi - lo) / spanOf(fineTf)) + 2) }).then(
             (got) => {
-              fine.bars = got.bars.filter((b) => b.timestamp >= from && b.timestamp < to);
+              fine.bars = got.bars.filter((b) => b.timestamp >= lo && b.timestamp < hi);
             },
             () => {
               fine.bars = [];
@@ -498,7 +524,7 @@ export default {
       const fine = R.fine;
       if (fine.bars === null) await fine.wait;
       if (stale(cell, R) || R.fine !== fine || !fine.tf || R.future[0]?.timestamp !== from) return;
-      const complete = cut(fine.bars, fine.tf, ses.until).shown;
+      const complete = cut(fine.bars, fine.tf, W(cell, ses.until, fine.tf)).shown;
       if (!complete.length || (R.open === from && R.openN === complete.length)) return;
       const bar = merge(complete, from);
       if (!feed(cell, bar)) return;
@@ -538,8 +564,8 @@ export default {
         bars = cell.raw || [];
       }
       // The new moment is before everything known: the bars after it are not all here
-      if (!bars.length || firstOpen(bars, cell.st.tf, until) === 0) return null;
-      return { key: keyOf(cell), bars: cut(bars, cell.st.tf, until).hidden, cursor, done };
+      if (!bars.length || firstOpen(bars, cell.st.tf, W(cell, until)) === 0) return null;
+      return { key: keyOf(cell), bars: cut(bars, cell.st.tf, W(cell, until)).hidden, cursor, done };
     }
     // Any move that is not "a few bars forward": every chart of the tab is loaded anew at the moment
     function jump(until, session = ses) {
@@ -617,7 +643,7 @@ export default {
         say(T('No more candles: the replay reached the latest one'));
         return false;
       }
-      moveTo(stepUntil(R.future, cell.st.tf, ses.until));
+      moveTo(real(cell, stepUntil(R.future, cell.st.tf, W(cell, ses.until))));
       return true;
     }
     /** One candle of the active chart forward. Resolves to false when there is nothing to show. */
@@ -634,7 +660,7 @@ export default {
       const cell = ctx.active();
       const R = cell && states.get(cell);
       if (!on() || !R?.ready || cell.raw.length < 2) return false;
-      jump(cell.raw[cell.raw.length - 1].timestamp);
+      jump(real(cell, cell.raw[cell.raw.length - 1].timestamp));
       return true;
     }
     /** Back to the moment the replay started from. */
@@ -692,12 +718,13 @@ export default {
       const list = cell.chart.getDataList();
       // The clicked candle stays the last one on screen; there must be something after it
       if (!Number.isInteger(index) || index < 0 || index >= list.length - 1) return say(T('Click a candle that has later candles to its right'));
-      start(Math.min(barEnd(list[index].timestamp, cell.st.tf), list[index + 1].timestamp));
+      start(real(cell, Math.min(barEnd(list[index].timestamp, cell.st.tf), list[index + 1].timestamp)));
     }
     function pickDate() {
       const day = parseDay(dateIn.value);
       if (day === null || day >= Date.now()) return say(T('Choose a date in the past'));
-      start(day, { byDate: true });
+      // The exchange's midnight of that date: the first candle that appears is of that trading day
+      start(realOf(day, '1d', tzOf(ctx.active())), { byDate: true });
     }
     ctx.on('cell:create', (cell) => {
       const veil = ui.el('div', 'fc-replay-veil');

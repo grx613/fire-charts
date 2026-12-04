@@ -94,5 +94,5 @@ test('locales: every language has the same sets of labels', () => {
     for (const k of ['ind', 'tf', 'tfShort', 'range', 'loc']) assert.deepEqual(Object.keys(LOCALES[lang][k]).sort(), Object.keys(LOCALES.en[k]).sort(), `${lang}.${k}`);
     assert.ok(Object.keys(LOCALES[lang].strings).length > 50);
   }
-  assert.equal(Object.keys(LOCALES.en.ind).length, 100);
+  assert.equal(Object.keys(LOCALES.en.ind).length, 107);
 });

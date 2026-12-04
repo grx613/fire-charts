@@ -1,0 +1,40 @@
+// Translations of the phrases of features/trendtools.js (the English phrase is
+// the key).
+export default {
+  ru: {
+    'Info line': 'Инфо-линия',
+    'Trend angle': 'Угол тренда',
+    'Cross line': 'Перекрестие',
+    'Arrow marker': 'Стрелка-маркер',
+    'Regression trend': 'Канал регрессии',
+    'Flat top/bottom': 'Плоский верх/низ',
+    'Disjoint channel': 'Раздельный канал',
+    d: 'д',
+    h: 'ч',
+    min: 'мин',
+  },
+  es: {
+    'Info line': 'Línea de información',
+    'Trend angle': 'Ángulo de tendencia',
+    'Cross line': 'Línea cruzada',
+    'Arrow marker': 'Marcador de flecha',
+    'Regression trend': 'Tendencia de regresión',
+    'Flat top/bottom': 'Techo/suelo plano',
+    'Disjoint channel': 'Canal disjunto',
+    d: 'd',
+    h: 'h',
+    min: 'min',
+  },
+  fr: {
+    'Info line': "Ligne d'information",
+    'Trend angle': 'Angle de tendance',
+    'Cross line': 'Ligne croisée',
+    'Arrow marker': 'Marqueur flèche',
+    'Regression trend': 'Tendance de régression',
+    'Flat top/bottom': 'Haut/bas plat',
+    'Disjoint channel': 'Canal disjoint',
+    d: 'j',
+    h: 'h',
+    min: 'min',
+  },
+};

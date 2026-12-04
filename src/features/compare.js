@@ -638,7 +638,7 @@ export default {
       fillList(box, cell, reopen);
     }
     const button = ui.topButton({
-      icon: ui.icon('<path d="M3 14l4-5 3 3 7-8"/><path d="M3 8l4 2 4-1 6 6" stroke-dasharray="2 2.500"/>'),
+      icon: ui.icon('<path d="M3 10l4-4 4 3 6-5"/><path d="M3 16l4-3 4 2 6-4" stroke-dasharray="0.1 3"/>'),
       title: T('Compare with another symbol'),
       label: T('Compare'),
       priority: 60,

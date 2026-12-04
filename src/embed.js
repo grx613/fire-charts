@@ -189,6 +189,57 @@ export function keyAction(e, { width = 300, bar = 6 } = {}) {
 }
 
 /**
+ * The height a popup may have: no taller than `room` less `gap` at both
+ * edges. A taller one — the menu of a group of drawing tools on a low window —
+ * gets this height and scrolls inside. Null when it fits.
+ */
+export function popCap(height, room, gap = 6) {
+  const max = Math.floor(room - 2 * gap);
+  return Number.isFinite(max) && max > 0 && height > max ? max : null;
+}
+
+/**
+ * The room for a popup inside the terminal: the part of the terminal that is in
+ * the window (`rTop` — its top in the window, `rHeight` — its height, `winH` —
+ * the window's height). The terminal cuts off what goes past its edges, so a
+ * popup must fit in it; when almost none of it is on screen (less than `min`),
+ * the whole terminal, as far as the window allows.
+ */
+export function popRoom({ rTop, rHeight, winH = Infinity, min = 200 }) {
+  const seen = Math.min(winH, rTop + rHeight) - Math.max(0, rTop);
+  return seen >= min ? seen : Math.min(winH, rHeight);
+}
+
+/**
+ * Whether an open popup must be sized and placed again: its height changed
+ * since the last fit (a module filled it after opening — the alerts window gets
+ * its list from the server). A pixel of rounding is not a change.
+ */
+export function refitNeeded(seen, now) {
+  return Number.isFinite(now) && Math.abs(now - (Number(seen) || 0)) > 1;
+}
+
+/**
+ * The top of a popup inside the terminal, in the terminal's coordinates.
+ * `top` — the wanted one (under the anchor, or beside it with `side`), `aTop` —
+ * the anchor's top, `rTop`/`rHeight` — the terminal's top in the window and its
+ * height, `h` — the popup's height (already capped by popCap with popRoom),
+ * `winH` — the window's height. The popup stays within the part of the
+ * terminal that is in the window; a menu that does not fit under its anchor
+ * opens above it. Never above the terminal's top: the terminal cuts it off.
+ */
+export function popTop({ top, side = false, aTop, rTop, rHeight, h, winH = Infinity, gap = 6 }) {
+  const lo = Math.max(gap, gap - rTop);
+  const hi = Math.min(rHeight - h - gap, winH - rTop - h - gap);
+  if (hi >= lo) {
+    if (!side && top > hi && aTop - rTop - h - gap >= lo) top = aTop - rTop - h - gap;
+    return Math.max(lo, Math.min(top, hi));
+  }
+  // Does not fit in what of the terminal is on screen: within the terminal, its top first
+  return Math.max(gap, Math.min(top, rHeight - h - gap));
+}
+
+/**
  * Where a popup goes in the layer above the page. `a` — the anchor's box,
  * `size` — of the popup, `view` — of the window; all in window coordinates.
  * Under the anchor (to the right of it with `side`), moved so that the whole

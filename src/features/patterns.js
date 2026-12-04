@@ -121,7 +121,7 @@ export default {
       const sides = labelSides(c.map((p) => p.y));
       return c.map((p, i) => (labels[i] ? { x: p.x, y: p.y + sides[i] * 9, text: labels[i], align: 'center', baseline: sides[i] < 0 ? 'bottom' : 'top' } : null)).filter(Boolean);
     };
-    const texts = (attrs, styles) => (attrs.length ? [{ type: 'text', ignoreEvent: true, attrs, styles }] : []);
+    const texts = (attrs, styles) => (attrs.length ? [{ type: 'text', attrs, styles }] : []);
     const middle = (p, q, text) => ({ x: (p.x + q.x) / 2, y: (p.y + q.y) / 2, text, align: 'center', baseline: 'middle' });
 
     // A zigzag with labels at the vertices; `fills` — triangles by point numbers,

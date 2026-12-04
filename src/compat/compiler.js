@@ -56,6 +56,9 @@ class Fx {
     this.nslots = 0;
     this.nstates = 0;
     this.ncalls = 0;
+    // The function each place of a call enters (null — a method, chosen by the kind of the value at run
+    // time): a run over the bars of another symbol makes the frame of a place it skips (lib/request.js)
+    this.defs = [];
     this.hist = false;
   }
 }
@@ -641,6 +644,7 @@ export function compileProgram(body, version, errors) {
       if (!argc[k] && !p.def) throw fail('E_ARG_MISSING', node, { name: def.name, arg: p.name });
     });
     const cidx = sc.fx.ncalls++;
+    sc.fx.defs[cidx] = def;
     const n = params.length;
     const vals = new Array(n);
     return (f) => {
@@ -677,6 +681,7 @@ export function compileProgram(body, version, errors) {
     const list = node.list.map((a) => cx(a, sc));
     const named = node.named.map((a) => ({ name: a.name, value: cx(a.value, sc), at: a }));
     const cidx = sc.fx.ncalls++;
+    sc.fx.defs[cidx] = null;
     const sidx = sc.fx.nstates++;
     const nl = list.length;
     // What the call means for each kind of value, found once: the script's method by kind, the built-in by namespace

@@ -196,7 +196,9 @@ labelSet('set_text_formatting', 'text_formatting', (s, [, v]) => (s.formatting =
 /** A label of the language → a label object of the output format. */
 export function labelOut(s, ctx) {
   const [shape, position] = LABEL_STYLES[s.style] || LABEL_STYLES.label_down;
-  const text = shape === 'text';
+  // label.style_text_outline: a bare text outlined with the color of the label
+  const outline = s.style === 'text_outline';
+  const text = shape === 'text' && !outline;
   const out = {
     x: ctx.x(s.x, s.xloc),
     y: typeof s.y === 'number' && s.y === s.y ? s.y : null,
@@ -210,6 +212,7 @@ export function labelOut(s, ctx) {
     color: text ? null : objColor(s.color),
     textColor: s.textcolor === undefined ? null : objColor(s.textcolor),
   };
+  if (outline) out.outline = true;
   if (s.tooltip) out.tooltip = s.tooltip;
   if (s.font === 'monospace') out.mono = true;
   const fmt = num(s.formatting);

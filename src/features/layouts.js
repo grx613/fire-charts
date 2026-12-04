@@ -415,7 +415,10 @@ export default {
     };
     ctx.on('cell:look', styleCell);
     ctx.on('cell:indicators', fitPanes);
-    ctx.on('cell:ready', fitBars);
+    // a view the user had (another tab and back, a reload) wins over the fitted width
+    ctx.on('cell:ready', (cell) => {
+      if (!cell.viewPut) fitBars(cell);
+    });
     ctx.on('resize', measureSoon);
     ctx.on('tab:change', measure);
 

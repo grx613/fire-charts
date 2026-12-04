@@ -1,6 +1,6 @@
 # Third-party notices
 
-Fire Charts itself (everything in `src/`, `docs/`, `examples/`, `test/`) is released
+FiRe Charts itself (everything in `src/`, `docs/`, `examples/`, `test/`) is released
 under MIT-0 — see [LICENSE](LICENSE). No attribution is required.
 
 The repository also ships one third-party file so that the examples work out of the box:

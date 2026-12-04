@@ -1,4 +1,4 @@
-# Fire Charts formula language
+# FiRe Charts formula language
 
 Write your own indicator as a few formulas and the chart draws it. A script is a list
 of lines like `name = formula` and calls like `plot(...)`:
@@ -319,6 +319,19 @@ alert(crossunder(fast, slow), "Fast EMA crossed below the slow one at {value}")
   work budget twenty times smaller than the editor's (`SCRIPT_ALERT_LIMITS` in
   `src/script-alerts.js`): a script that does not fit is refused, and one that keeps
   failing is paused with the reason.
+- **A strategy is counted from a fixed candle.** The position of a strategy depends on
+  the candle its count starts from (the size of an order taken from the equity,
+  counters, `var`). So the host does not count it on the latest candles of the series,
+  which move with every check: it keeps the time of the first candle of the count (an
+  anchor) and starts from it every time, as a chart that was opened once and left open
+  would. When the anchor comes close to the start of the series, the host counts a
+  fresh, later window too and moves to it only when both counts hold the same position
+  (`state` of `runForAlert` — `strategyState`: side, entry time and entries of the open
+  position, the latest trades) and give the same signal now. A fill already sent is
+  never sent again; after a move, the size of later orders comes from the equity of
+  the fresh window. An alert without an anchor yet is first counted on the whole series,
+  as before. A series that is markedly shorter than usual for one check (the host could
+  not load the full history in time) does not move the anchor.
 - In a strategy `alert()` works the same way, and `when` may follow the state of the
   position: `alert(position_size > 0 and position_size[1] == 0, "Entered at {value}")`.
 
@@ -404,6 +417,10 @@ hline(0)
 ```
 
 ## Examples
+
+The editor opens an example with its title, the names of its inputs and lines and the texts
+of its alerts in the language of the terminal (`exampleSource(key, T)` of the `scripts`
+module: a text in quotes changes, the code does not). Below — the English texts.
 
 ### Bollinger Bands
 

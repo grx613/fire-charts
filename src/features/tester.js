@@ -1008,6 +1008,12 @@ export default {
       computeAll();
     });
     ctx.on('destroy', () => ctx.cells().forEach((cell) => clearTimeout(timers.get(cell))));
+    // Another module asks for the report (the signals of an indicator: "Check on history")
+    ctx.on('tester:show', () => {
+      panel.show(true);
+      remember();
+      render();
+    });
 
     // A shared chart with the report open is opened with the report
     ctx.filter('share:payload', (payload, cell) => (panel.shown && cell && strategiesOf(cell).length ? { ...payload, x: { ...payload.x, [ctx.name]: { open: true, view } } } : undefined));

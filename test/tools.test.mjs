@@ -1,12 +1,15 @@
 // Drawing tools of the feature modules: the math of long/short positions
-// (features/positions.js) and of waves and patterns (features/patterns.js),
-// and the `tools` field every module lists its tools in. Run: npm test
+// (features/positions.js), of waves and patterns (features/patterns.js) and of
+// the ends of a channel (features/channels.js), and the `tools` field every
+// module lists its tools in. Run: npm test
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { checkFeature, toolsOf } from '../src/plugins.js';
 import { FEATURES } from '../src/fire-charts.js';
 import positions, { atrOf, defaultLevels, positionStats, positionSize, positionOutcome, constrainPosition, positionModel, parseSettings, formatSettings, durationParts, labelLeft, POSITION_RULES } from '../src/features/positions.js';
 import patterns, { legRatios, harmonicName, labelSides, apexOf } from '../src/features/patterns.js';
+import { channelEnds, channelText, channelLines } from '../src/features/channels.js';
+import { figureAt, cleanRule } from '../src/alert-rules.js';
 
 const DAY = 86400_000;
 const bar = (i, high, low, close) => ({ timestamp: i * DAY, open: close, high, low, close });
@@ -77,4 +80,25 @@ test('patterns: leg ratios, harmonic names, label sides, the apex of a triangle'
   assert.equal(harmonicName(100, 200, 134, 169.1, 121.4), '');
   assert.deepEqual(labelSides([500, 300, 400, 100]), [1, -1, 1, -1]);
   assert.deepEqual(apexOf({ x: 0, y: 0 }, { x: 10, y: 5 }, { x: 0, y: 20 }, { x: 10, y: 15 }), { x: 20, y: 10 });
+});
+
+test('a channel runs from its first point to the second, extended to the right by default; an alert watches what is drawn', () => {
+  // No text (a channel saved earlier) — extended to the right only
+  assert.deepEqual(channelEnds(''), { left: false, right: true });
+  assert.deepEqual(channelEnds('l=1;r=0'), { left: true, right: false });
+  assert.equal(channelText({ left: false, right: true }), '');
+  assert.equal(channelText({ left: true, right: false }), 'l=1;r=0');
+  // A pane 800 wide; points (100, 300) and (300, 200), the third one 40 px below the line
+  const c = [{ x: 100, y: 300 }, { x: 300, y: 200 }, { x: 200, y: 290 }];
+  const xs = (lines) => lines.map((l) => l.coordinates.map((p) => p.x));
+  assert.deepEqual(xs(channelLines(c, 800, 400)), [[100, 800], [100, 800]]);
+  assert.deepEqual(xs(channelLines(c, 800, 400, 0, { left: true, right: true })), [[0, 800], [0, 800]]);
+  assert.deepEqual(xs(channelLines(c, 800, 400, 1, { left: false, right: false })), [[100, 300], [100, 300], [100, 300]]);
+  // The rule: the sides are fig.l / fig.r; a channel not extended to the right ends at its second point
+  const bars = Array.from({ length: 6 }, (_, i) => ({ timestamp: i * 3600_000, open: 10, high: 11, low: 9, close: 10 }));
+  const fig = { n: 'parallelStraightLine', p: [[3600_000, 10], [3 * 3600_000, 14], [2 * 3600_000, 9]] };
+  assert.deepEqual([figureAt(fig, bars, '1h').from, figureAt(fig, bars, '1h').to], [1, null]);
+  assert.deepEqual([figureAt({ ...fig, r: 0 }, bars, '1h').from, figureAt({ ...fig, r: 0 }, bars, '1h').to], [1, 3]);
+  assert.deepEqual(figureAt({ ...fig, l: 1 }, bars, '1h').at(0), [5, 8]);
+  assert.deepEqual(cleanRule({ t: 'draw', op: 'exit', fig: { ...fig, l: true, r: false } }).fig, { ...fig, l: 1, r: 0 });
 });

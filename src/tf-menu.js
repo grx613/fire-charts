@@ -1,7 +1,7 @@
 // Fire Charts — the menu of intervals beyond the ready-made row: custom ones
 // ("45 min", "3 hours", "2 days", a quarter, a year), second-based ones for a
 // symbol whose datafeed has one-second bars, a field for any other interval
-// and the star that keeps the current custom interval in the row. The core
+// and a star at every interval that puts it on the top bar or takes it off. The core
 // loads this file on demand (fire-charts.js, openIntervals); how a custom
 // interval is built — intervals.js.
 import strings from './tf-menu.i18n.js';
@@ -17,22 +17,25 @@ export const PRESETS = {
 };
 
 /**
- * What the menu offers for a symbol with the intervals `available`: every
- * preset the symbol can show and is not already in its own list, by group.
+ * Every interval the menu lists for a symbol with the intervals `available`, by
+ * group: its own (seconds included), the ready-made ones and presets it can show, the user's added
+ * ones (`extra`) and the current one — each once, by length.
  */
-export function choices(IV, available) {
+export function menuGroups(IV, available, extra = []) {
   const own = Array.isArray(available) ? available : [];
+  const all = [...new Set([...own, ...IV.STANDARD, ...Object.values(PRESETS).flat(), ...extra])].filter((tf) => IV.okTf(tf) && (!own.length || IV.planOf(tf, available)));
   const out = {};
-  for (const [group, list] of Object.entries(PRESETS)) {
-    const ok = list.filter((tf) => (group === 's' || !own.includes(tf)) && IV.planOf(tf, available));
-    if (ok.length) out[group] = ok;
+  for (const tf of all.sort((a, b) => IV.tfMs(a) - IV.tfMs(b))) {
+    const unit = IV.parseTf(tf)?.unit;
+    const group = unit === 's' ? 's' : unit === 'min' ? 'min' : unit === 'h' ? 'h' : 'd';
+    (out[group] ||= []).push(tf);
   }
-  return out;
+  return Object.fromEntries(['s', 'min', 'h', 'd'].filter((g) => out[g]).map((g) => [g, out[g]]));
 }
 
 /**
  * env: { IV, T, ui, anchor, cell, available, short(tf), title(tf),
- *        favourites() → [tf], max, pick(tf), toggle(tf) }
+ *        favourites() → [tf], inRow(tf), canAdd(tf), star (svg path), pick(tf), toggle(tf) }
  */
 export function openMenu(env) {
   const { IV, T, ui, cell, available } = env;
@@ -42,37 +45,30 @@ export function openMenu(env) {
     const fill = () => {
       p.textContent = '';
       const now = cell.st.tf;
-      const favs = env.favourites();
-      const chip = (tf) => {
-        const b = ui.btn(`fc-tf${tf === now ? ' on' : ''}`, ui.esc(env.short(tf)), env.title(tf));
+      // Every interval with its star: the starred ones stand as buttons on the top bar
+      const item = (tf) => {
+        const box = ui.el('div', `fc-tfm-it${tf === now ? ' on' : ''}`);
+        const b = ui.btn(`fc-tf${tf === now ? ' on' : ''}`, ui.esc(env.title(tf)), env.title(tf));
         b.dataset.tf = tf;
         b.addEventListener('click', () => env.pick(tf));
-        return b;
-      };
-      // The current custom interval: keep it in the row or take it out
-      if (!IV.isStandard(now) || favs.includes(now)) {
-        const on = favs.includes(now);
-        const star = ui.btn(`fc-mi fc-tfm-star${on ? ' on' : ''}`, `${ui.icon('<path d="M10 3l2.200 4.500 4.900.700-3.550 3.450.850 4.850L10 14.200 5.600 16.500l.850-4.850L2.900 8.200l4.900-.700z"/>')}<span>${ui.esc(`${env.title(now)} — ${on ? T('remove from the row') : T('keep in the row')}`)}</span>`);
-        star.disabled = !on && favs.length >= env.max;
+        const on = env.inRow(tf);
+        const star = ui.btn(`fc-tf-star${on ? ' on' : ''}`, ui.icon(env.star || ''), on ? T('Remove from the top bar') : T('Add to the top bar'));
+        star.dataset.tf = tf;
+        star.setAttribute('aria-pressed', on ? 'true' : 'false');
+        star.disabled = !env.canAdd(tf);
         star.addEventListener('click', () => {
-          env.toggle(now);
+          env.toggle(tf);
           fill();
         });
-        p.appendChild(star);
-      }
-      const usable = favs.filter((tf) => IV.planOf(tf, available));
-      if (usable.length) {
-        p.appendChild(ui.el('div', 'fc-hint', ui.esc(T('In the row'))));
-        const row = ui.el('div', 'fc-tfm-row');
-        for (const tf of usable) row.appendChild(chip(tf));
-        p.appendChild(row);
-      }
-      const groups = choices(IV, available);
+        box.append(b, star);
+        return box;
+      };
+      const groups = menuGroups(IV, available, [...env.favourites(), now]);
       for (const [group, list] of Object.entries(groups)) {
         p.appendChild(ui.el('div', 'fc-hint', ui.esc(GROUP_TITLES[group])));
-        const row = ui.el('div', 'fc-tfm-row');
-        for (const tf of list) row.appendChild(chip(tf));
-        p.appendChild(row);
+        const grid = ui.el('div', 'fc-tfm-grid');
+        for (const tf of list) grid.appendChild(item(tf));
+        p.appendChild(grid);
       }
       // Any other interval
       p.appendChild(ui.el('div', 'fc-hint', ui.esc(T('Your own interval'))));

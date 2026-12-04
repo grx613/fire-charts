@@ -124,6 +124,37 @@ export function tfBarEnd(timestamp, tf) {
   return timestamp + p.ms;
 }
 
+const zones = new Map();
+/**
+ * What to add to a UTC time to get the wall clock of the zone `tz`, ms (0 for
+ * UTC, no zone or a zone the browser does not know). Asked once per half an
+ * hour of data: zones change their offset on such a boundary.
+ */
+export function zoneOffset(tz, t) {
+  if (!tz || tz === 'UTC') return 0;
+  let z = zones.get(tz);
+  if (z === undefined) {
+    try {
+      z = { fmt: new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }), memo: new Map() };
+    } catch {
+      z = null;
+    }
+    zones.set(tz, z);
+  }
+  if (!z) return 0;
+  const slot = Math.floor(t / 1_800_000);
+  let off = z.memo.get(slot);
+  if (off === undefined) {
+    const at = slot * 1_800_000;
+    const p = {};
+    for (const x of z.fmt.formatToParts(new Date(at))) p[x.type] = Number(x.value);
+    off = Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second) - at;
+    if (z.memo.size > 4000) z.memo.clear();
+    z.memo.set(slot, off);
+  }
+  return off;
+}
+
 /**
  * Check what a user typed: (number, unit) → the interval id, or null when it
  * is out of range. "60 min" becomes "1h".
@@ -132,4 +163,45 @@ export function makeTf(n, unit) {
   const k = Math.floor(Number(n));
   if (!Number.isFinite(k) || k < 1 || !UNIT_MS[unit] || k > 999) return null;
   return canonTf(`${k}${unit}`);
+}
+
+/**
+ * The row of intervals on the top bar. By default — the intervals the symbol has
+ * (`own`, the datafeed's order; second-based ones stay in the menu); the user's
+ * favourites change it: `added` — intervals put into the row (custom ones and the
+ * ready-made ones the symbol does not list, built from a shorter one), `removed` —
+ * ready-made ones taken out of it. An added interval stands there only when the
+ * symbol can show it (planOf), among the others by length; `current` is in the row
+ * while it is chosen. Returns the list of interval ids.
+ */
+export function tfRow({ own = [], added = [], removed = [], current = null } = {}) {
+  const row = (Array.isArray(own) ? own : []).filter((tf) => !tfSeconds(tf) && !removed.includes(tf));
+  const more = (Array.isArray(added) ? added : []).filter((tf) => !Array.isArray(own) || !own.length || planOf(tf, own));
+  for (const tf of [...more, current]) {
+    if (!tf || row.includes(tf)) continue;
+    const at = row.findIndex((x) => tfMs(x) > tfMs(tf));
+    row.splice(at < 0 ? row.length : at, 0, tf);
+  }
+  return row;
+}
+
+/** Whether an interval stands in the row by the user's choice or by default (not as the current one). */
+export const inRow = (tf, { own = [], added = [], removed = [] } = {}) => tfRow({ own, added, removed }).includes(tf);
+
+/**
+ * The star of an interval was pressed: the new { added, removed } of the user. In the
+ * row — it leaves it (out of `added`, and into `removed` when the symbol has it by
+ * default); out of the row — it comes in. `max` caps each list (the oldest go first).
+ */
+export function toggleRow(tf, { own = [], added = [], removed = [] } = {}, max = 12) {
+  const id = canonTf(tf);
+  let add = (Array.isArray(added) ? added : []).filter((x) => x !== id);
+  let rem = (Array.isArray(removed) ? removed : []).filter((x) => x !== id);
+  if (!id) return { added: add, removed: rem };
+  // The symbol's own second-based intervals are not in its row by default (tfRow): a star adds them like any other
+  const ownList = (Array.isArray(own) ? own : []).filter((x) => !tfSeconds(x));
+  if (inRow(id, { own: Array.isArray(own) ? own : [], added, removed })) {
+    if (ownList.includes(id)) rem = [...rem, id].slice(-max);
+  } else if (!ownList.includes(id)) add = [...add, id].slice(-max);
+  return { added: add, removed: rem };
 }

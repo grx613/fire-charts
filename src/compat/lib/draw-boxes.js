@@ -336,6 +336,8 @@ registerKind('table', (s) => {
     if (c.width > 0) out.w = Math.min(100, c.width);
     if (c.height > 0) out.h = Math.min(100, c.height);
     if (c.text_font_family === 'monospace') out.mono = true;
+    // A hint under the pointer over the cell (script-draw.js, the tooltips of labels)
+    if (c.tooltip) out.tooltip = c.tooltip;
     cells.push(formatOf(c.text_formatting, out));
     if (cells.length >= 500) break;
   }

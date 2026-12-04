@@ -6,19 +6,22 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import * as INDEX from '../src/features/index.js';
 import * as LAZY from '../src/lazy.js';
+import * as DRAW_PACKS from '../src/draw-packs.js';
 import { checkFeature, resolveFeatures, stateExt, translator, createBus } from '../src/plugins.js';
 import { normState, LIMITS } from '../src/calc.js';
 import { LOCALES } from '../src/i18n.js';
 import { FEATURES } from '../src/fire-charts.js';
 
 const DIR = new URL('../src/features/', import.meta.url);
-const files = fs.readdirSync(DIR).filter((f) => f.endsWith('.js') && !f.endsWith('.i18n.js') && f !== 'index.js');
+// modules only: not dictionaries, not the declarations of packs of drawing tools (<pack>.tools.js, draw-packs.js)
+const files = fs.readdirSync(DIR).filter((f) => f.endsWith('.js') && !f.endsWith('.i18n.js') && !f.endsWith('.tools.js') && f !== 'index.js');
 const JUNK = [undefined, null, 0, 'text', [], { open: 'yes', list: 'no', on: [] }, { a: { b: { c: 1 } } }];
 
 test('every features/<name>.js is listed in index.js or in lazy.js and is a valid module named after its file', () => {
   const list = Object.values(INDEX);
   // a module that loads on demand stands in the terminal as a light stand-in (lazy.js, test/shell.test.mjs)
-  const lazy = Object.values(LAZY);
+  // packs of drawing tools load on demand too (draw-packs.js): the toolbar has their declarations
+  const lazy = [...Object.values(LAZY), ...Object.values(DRAW_PACKS)];
   assert.deepEqual(FEATURES, [...list, ...lazy]);
   for (const f of FEATURES) assert.equal(checkFeature(f), null, `${f?.name}: ${checkFeature(f)}`);
   for (const f of lazy) assert.equal(f.lazy, true, f.name);
@@ -32,6 +35,8 @@ test('phrases of every module are translated to ru, es, fr; code files carry Eng
     assert.doesNotMatch(src, /[^\x00-\x7f‘’“”…—–·×→←−≠≤≥°€£¥]/, `${file}: translations belong to ${name}.i18n.js`);
     const used = new Set([...src.matchAll(/\bT\(\s*'((?:[^'\\]|\\.)+)'\s*\)/g)].map((m) => m[1].replace(/\\'/g, "'")));
     const listed = FEATURES.find((f) => f.name === name);
+    // a pack takes the titles and sections of its tools from its declaration: T(t.title)
+    if (listed.pack) for (const t of (await import(new URL(`${name}.tools.js`, DIR))).default.tools) for (const x of [t.title, t.sub]) if (x) used.add(x);
     // the dictionary of a module that loads on demand comes with the module, not with its stand-in
     const own = (listed.lazy ? (await import(new URL(file, DIR))).default : listed).strings || {};
     for (const lang of ['ru', 'es', 'fr']) {

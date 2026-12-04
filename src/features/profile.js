@@ -362,7 +362,7 @@ export default {
         const x1 = Math.max(c[0].x, c[1].x);
         const edges = { type: 'line', attrs: [{ coordinates: [{ x: x0, y: 0 }, { x: x0, y: bounding.height }] }, { coordinates: [{ x: x1, y: 0 }, { x: x1, y: bounding.height }] }], styles: { style: 'dashed' } };
         const { profile: p, noVolume } = spanProfile(chart, overlay);
-        if (!p) return noVolume ? [edges, { type: 'text', ignoreEvent: true, attrs: { x: (x0 + x1) / 2, y: bounding.height / 2, text: T('No volume data'), align: 'center', baseline: 'middle' } }] : [edges];
+        if (!p) return noVolume ? [edges, { type: 'text', attrs: { x: (x0 + x1) / 2, y: bounding.height / 2, text: T('No volume data'), align: 'center', baseline: 'middle' } }] : [edges];
         const colors = palette();
         const zone = Math.max(8, x1 - x0);
         const rects = { up0: [], up1: [], down0: [], down1: [] };
@@ -379,7 +379,7 @@ export default {
           if (wu > 0) rects[`up${bright}`].push({ x: x0 + wd, y, width: wu, height });
         }
         const yPoc = yAxis.convertToPixel(p.pocPrice);
-        const fill = (list, color, a) => ({ type: 'rect', ignoreEvent: true, attrs: list, styles: { style: 'fill', color: theme.alpha(color, a), borderSize: 0 } });
+        const fill = (list, color, a) => ({ type: 'rect', attrs: list, styles: { style: 'fill', color: theme.alpha(color, a), borderSize: 0 } });
         return [
           fill(rects.down0, colors.down, 0.22),
           fill(rects.down1, colors.down, 0.48),
@@ -387,7 +387,7 @@ export default {
           fill(rects.up1, colors.up, 0.48),
           edges,
           { type: 'line', attrs: { coordinates: [{ x: x0, y: yPoc }, { x: x1, y: yPoc }] } },
-          { type: 'text', ignoreEvent: true, attrs: { x: x0 + 4, y: yPoc - 3, text: `POC ${priceText(chart, p.pocPrice)}`, baseline: 'bottom' } },
+          { type: 'text', attrs: { x: x0 + 4, y: yPoc - 3, text: `POC ${priceText(chart, p.pocPrice)}`, baseline: 'bottom' } },
         ].filter((f) => f.type !== 'rect' || f.attrs.length);
       },
     });

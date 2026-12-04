@@ -312,7 +312,7 @@ export default {
         const gain = res.hit ? res.hit === 'target' : (res.price - m.entry) * dir >= 0;
         if (!res.hit && m.entry) now = ((res.price - m.entry) / Math.abs(m.entry)) * 100 * dir;
         out.push({ type: 'rect', attrs: { x: x0, y: Math.min(yE, yo), width: Math.max(1, xo - x0), height: Math.max(1, Math.abs(yo - yE)) }, styles: { style: 'fill', color: gain ? col.upPath : col.downPath } });
-        out.push({ type: 'line', ignoreEvent: true, attrs: { coordinates: [{ x: x0, y: yE }, { x: xo, y: yo }] }, styles: { style: 'dashed', color: col.line, size: 1, dashedValue: [4, 3] } });
+        out.push({ type: 'line', attrs: { coordinates: [{ x: x0, y: yE }, { x: xo, y: yo }] }, styles: { style: 'dashed', color: col.line, size: 1, dashedValue: [4, 3] } });
       }
       out.push(edge(yT, col.up), edge(yS, col.down), edge(yE, col.line));
 
@@ -323,7 +323,7 @@ export default {
       const short = paneWidth !== null && paneWidth < POSITION_RULES.shortBelow;
       const text = (y, baseline, content, styles) => {
         const attrs = { x: labelLeft(mid, textWidth(content), paneWidth), y, text: content, align: 'left', baseline };
-        return styles ? { type: 'text', ignoreEvent: true, attrs, styles } : { type: 'text', ignoreEvent: true, attrs };
+        return styles ? { type: 'text', attrs, styles } : { type: 'text', attrs };
       };
       // `row` 1, 2 — further lines away from the zone
       const label = (y, content, styles, row = 0) => (y < yE ? text(y - 5 - row * 23, 'bottom', content, styles) : text(y + 5 + row * 23, 'top', content, styles));
@@ -412,7 +412,7 @@ export default {
         return [
           { type: 'rect', attrs: { x: x0, y: Math.min(c[0].y, c[1].y), width: Math.max(1, x1 - x0), height: Math.max(1, Math.abs(c[1].y - c[0].y)) }, styles: { style: 'fill' } },
           { type: 'line', attrs: [{ coordinates: [{ x: x0, y: c[0].y }, { x: x1, y: c[0].y }] }, { coordinates: [{ x: x0, y: c[1].y }, { x: x1, y: c[1].y }] }, ...arrow({ x: mid, y: c[0].y }, { x: mid, y: c[1].y })] },
-          { type: 'text', ignoreEvent: true, attrs: { x: mid, y: c[1].y + (up ? -6 : 6), text, align: 'center', baseline: up ? 'bottom' : 'top' } },
+          { type: 'text', attrs: { x: mid, y: c[1].y + (up ? -6 : 6), text, align: 'center', baseline: up ? 'bottom' : 'top' } },
         ];
       },
     });
@@ -439,7 +439,7 @@ export default {
         return [
           { type: 'rect', attrs: { x: Math.min(c[0].x, c[1].x), y: y0, width: Math.max(1, Math.abs(c[1].x - c[0].x)), height: Math.max(1, y1 - y0) }, styles: { style: 'fill' } },
           { type: 'line', attrs: [{ coordinates: [{ x: c[0].x, y: y0 }, { x: c[0].x, y: y1 }] }, { coordinates: [{ x: c[1].x, y: y0 }, { x: c[1].x, y: y1 }] }, ...arrow({ x: c[0].x, y: mid }, { x: c[1].x, y: mid })] },
-          { type: 'text', ignoreEvent: true, attrs: { x: (c[0].x + c[1].x) / 2, y: y0 - 6, text: parts.join(' · '), align: 'center', baseline: 'bottom' } },
+          { type: 'text', attrs: { x: (c[0].x + c[1].x) / 2, y: y0 - 6, text: parts.join(' · '), align: 'center', baseline: 'bottom' } },
         ];
       },
     });

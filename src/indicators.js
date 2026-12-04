@@ -217,6 +217,229 @@ export function sessionsAt(bars) {
   });
 }
 
+// ---------------------------------------------------------------- ATR range probability
+// Lines of ATRPROB: the anchor and four levels on each side
+const ATRP_LINES = [['base', '0%'], ...[1, 2, 3, 4].flatMap((k) => [[`u${k}`, `+${k}`], [`d${k}`, `−${k}`]])];
+export const ATRP_RULES = {
+  // Fewer completed periods than this — the level gets no percent: a share of a handful of days says little
+  minSamples: 10,
+  // The levels of the last period go on this many candles beyond the last one
+  ahead: 5,
+};
+// The period of ATRPROB: never shorter than a candle. Auto — the shortest that fits: a day
+// inside a day and on daily candles, a week on weekly ones, a month on monthly, a year above
+const atrpPeriod = (choice, step) => {
+  const least = step <= DAY ? 1 : step <= 7 * DAY ? 2 : step <= 31 * DAY ? 3 : 5;
+  return Math.max(least, choice > 0 ? [1, 2, 3, 5][Math.min(3, Math.round(choice) - 1)] : least);
+};
+// Colors of the levels: 1 — green above and red below, 2 — red above and green below
+// (as resistance and support), 3 — the accent color, 4 — gray
+function atrpColors(scheme) {
+  const out = {};
+  for (const [key] of ATRP_LINES) {
+    if (key === 'base') continue;
+    const above = key[0] === 'u';
+    out[key] = scheme === 2 ? (above ? 'down' : 'up') : scheme === 3 ? 'accent' : scheme === 4 ? 'muted' : above ? 'up' : 'down';
+  }
+  return out;
+}
+const pctText = (x) => `${Math.round(x * 100)}%`;
+/**
+ * ATRPROB: candles grouped by calendar period; the ATR of a period is Wilder's
+ * average of the true ranges of the n periods before it (the first period on the
+ * chart may be cut by the start of the history and is left out); the anchor is
+ * the close of the previous period (anchor 1) or the open of this one (2). A row
+ * of a candle holds the levels of its period (`base`, `u1..u4`, `d1..d4`, a level
+ * of 0% — none) and `seq` — the number of the period; the result's `tags` give
+ * by `seq` the text of every level: "+50% · 41%" — the level in ATRs and the share
+ * of the last `lookback` completed periods before this one that reached it.
+ * Only the last `shown` periods of the chart get rows; `future` — the levels of
+ * the last one for ATRP_RULES.ahead candles beyond it.
+ *
+ * `source` — daily (or longer, but not longer than the period) bars of the same
+ * symbol, for an intraday chart whose own history is days long: the periods are
+ * then taken from them (a complete day of the source is the truth for that day),
+ * the chart only adds the days the source has not got yet. Bars of the source
+ * after the last period of the chart are not looked at (a bar replay), and the
+ * bar of the current period — still being built — gives its open only.
+ */
+// Bars by calendar period: { key, from, to, o, h, l, c } (`from`, `to` — the bars of the list)
+function periodsOf(bars, period) {
+  const out = [];
+  for (let i = 0; i < bars.length; i++) {
+    const b = bars[i];
+    const k = periodKey(b.timestamp, period);
+    const x = out[out.length - 1];
+    if (!x || x.key !== k) {
+      if (x) x.to = i;
+      out.push({ key: k, from: i, to: bars.length, o: b.open, h: b.high, l: b.low, c: b.close });
+    } else {
+      x.h = Math.max(x.h, b.high);
+      x.l = Math.min(x.l, b.low);
+      x.c = b.close;
+    }
+  }
+  return out;
+}
+export function atrRangeProbability(bars, { n, anchor, period, ks, lookback, shown, source }) {
+  const len = bars.length;
+  const out = bars.map(() => ({}));
+  if (!len) return out;
+  // The first period of the chart may be cut by the start of the loaded history: its range is
+  // not used (`cut`), its close still is the previous close of the next one
+  const own = periodsOf(bars, period).map((x, j) => ({ ...x, cut: j === 0 }));
+  let per = own;
+  if (Array.isArray(source) && source.length) {
+    const last = own[own.length - 1].key;
+    const src = new Map(periodsOf(source, period).filter((x) => x.key <= last).map((x) => [x.key, x]));
+    const mine = new Map(own.map((x) => [x.key, x]));
+    per = [...new Set([...src.keys(), ...mine.keys()])].sort((a, b) => a - b).map((k) => {
+      const s = src.get(k);
+      const o = mine.get(k);
+      return s ? { key: k, o: s.o, h: s.h, l: s.l, c: s.c, cut: false, from: o?.from, to: o?.to } : o;
+    });
+  }
+  const m = per.length;
+  // ATR known at the start of period j: the true ranges of the whole periods before it
+  const atr = new Array(m).fill(null);
+  let first = 0;
+  let count = 0;
+  let cur = null;
+  for (let j = 2; j < m; j++) {
+    const x = per[j - 1];
+    if (!x.cut) {
+      const pc = per[j - 2].c;
+      const tr = Math.max(x.h, pc) - Math.min(x.l, pc);
+      if (cur === null) {
+        first += tr;
+        if (++count === n) cur = first / n;
+      } else cur = (cur * (n - 1) + tr) / n;
+    }
+    atr[j] = cur;
+  }
+  const base = per.map((x, j) => (j ? (anchor === 2 ? x.o : per[j - 1].c) : null));
+  const mult = ks.map((k) => k / 100);
+  // Running counts over completed periods: samples and hits of every level, up and down
+  const sums = { n: [0], up: mult.map(() => [0]), dn: mult.map(() => [0]) };
+  for (let j = 0; j < m; j++) {
+    const ok = atr[j] !== null && j < m - 1 && !per[j].cut;
+    const tol = ok ? atr[j] * 1e-9 : 0;
+    sums.n.push(sums.n[j] + (ok ? 1 : 0));
+    mult.forEach((k, q) => {
+      sums.up[q].push(sums.up[q][j] + (ok && per[j].h - base[j] >= k * atr[j] - tol ? 1 : 0));
+      sums.dn[q].push(sums.dn[q][j] + (ok && base[j] - per[j].l >= k * atr[j] - tol ? 1 : 0));
+    });
+  }
+  out.tags = {};
+  const drawn = [];
+  for (let j = m - 1; j >= 1 && drawn.length < shown; j--) if (per[j].from !== undefined) drawn.unshift(j);
+  for (const j of drawn) {
+    const a = atr[j];
+    if (a === null) continue;
+    const row = { base: base[j], seq: j };
+    const from = Math.max(0, j - lookback);
+    const samples = sums.n[j] - sums.n[from];
+    const tags = { base: '0%' };
+    mult.forEach((k, q) => {
+      if (!(k > 0)) return;
+      const p = `${Math.round(k * 100)}%`;
+      const share = (s) => (samples >= ATRP_RULES.minSamples ? ` · ${pctText((s[q][j] - s[q][from]) / samples)}` : '');
+      row[`u${q + 1}`] = base[j] + k * a;
+      row[`d${q + 1}`] = base[j] - k * a;
+      tags[`u${q + 1}`] = `+${p}${share(sums.up)}`;
+      tags[`d${q + 1}`] = `−${p}${share(sums.dn)}`;
+    });
+    out.tags[j] = tags;
+    for (let i = per[j].from; i < per[j].to; i++) out[i] = row;
+  }
+  const last = out[len - 1];
+  if (last.seq === undefined) out.note = 'history';
+  else {
+    const { seq, ...levels } = last;
+    out.future = Array.from({ length: ATRP_RULES.ahead }, () => levels);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- Heikin Ashi of the RSI
+/**
+ * HARSI: Heikin Ashi candles drawn from the RSI instead of prices, centred on zero (RSI − 50).
+ * The raw candle of a bar: open — the RSI of the close one bar earlier, close — the RSI of the
+ * close, high and low — the larger and the smaller of the RSI of the highs and of the lows.
+ * Heikin Ashi over it: close = (o + h + l + c) / 4; open = (open before × s + close before) /
+ * (s + 1) — s = 1 is the classic halfway point, a larger s smooths the open more; the first
+ * open is the middle of the raw open and close; high and low take in the body. The line — the
+ * RSI of (open + high + low + close) / 4 of the prices over its own length, also minus 50.
+ */
+export function harsi(bars, n, s, m) {
+  const len = bars.length;
+  const rc = rsi(closes(bars), n);
+  const rh = rsi(col(bars, 'high'), n);
+  const rl = rsi(col(bars, 'low'), n);
+  const out = { o: Array(len).fill(null), h: Array(len).fill(null), l: Array(len).fill(null), c: Array(len).fill(null) };
+  out.rsi = each(rsi(bars.map((b) => (b.open + b.high + b.low + b.close) / 4), m), (x) => x - 50);
+  let po = null;
+  let pc = null;
+  for (let i = 0; i < len; i++) {
+    if (!has(rc[i]) || !has(rh[i]) || !has(rl[i])) continue;
+    const c = rc[i] - 50;
+    const o = i > 0 && has(rc[i - 1]) ? rc[i - 1] - 50 : c;
+    const hi = Math.max(rh[i], rl[i]) - 50;
+    const lo = Math.min(rh[i], rl[i]) - 50;
+    const hc = (o + hi + lo + c) / 4;
+    const ho = po === null ? (o + c) / 2 : (po * s + pc) / (s + 1);
+    out.o[i] = ho;
+    out.c[i] = hc;
+    out.h[i] = Math.max(hi, ho, hc);
+    out.l[i] = Math.min(lo, ho, hc);
+    po = ho;
+    pc = hc;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- Nadaraya–Watson envelope
+/**
+ * Nadaraya–Watson envelope that does not repaint: the estimate at a bar is the Gaussian-weighted
+ * average of the closes of this bar and the ones before it — the close j bars back weighs
+ * exp(−j² / (2h²)), at most `win` bars — so a new bar never changes the values already drawn and
+ * bar replay sees nothing of the future. Bands: the estimate ± mult × the mean absolute gap
+ * between the close and the estimate over the last `win` bars (over all there are while the
+ * history is shorter). The estimate starts once the kernel has ceil(4h) + 1 bars (or the whole
+ * window), the bands — once there are as many gaps; weights below e^−32 (beyond 8h) are left out.
+ */
+export function nwEnvelope(bars, h, mult, win) {
+  const c = closes(bars);
+  const len = c.length;
+  const reach = Math.min(win, Math.ceil(8 * h) + 1);
+  const w = Array.from({ length: reach }, (_, j) => Math.exp(-(j * j) / (2 * h * h)));
+  const warm = Math.min(win, Math.ceil(4 * h) + 1);
+  const mid = Array(len).fill(null);
+  const up = Array(len).fill(null);
+  const dn = Array(len).fill(null);
+  const gap = Array(len).fill(0);
+  let acc = 0;
+  let cnt = 0;
+  for (let i = warm - 1; i < len; i++) {
+    let sw = 0;
+    let sv = 0;
+    for (let j = 0, top = Math.min(reach, i + 1); j < top; j++) {
+      sw += w[j];
+      sv += w[j] * c[i - j];
+    }
+    mid[i] = sv / sw;
+    gap[i] = Math.abs(c[i] - mid[i]);
+    acc += gap[i];
+    if (cnt < win) cnt++;
+    else acc -= gap[i - win];
+    if (cnt < warm) continue;
+    const band = (Math.max(0, acc) / cnt) * mult;
+    up[i] = mid[i] + band;
+    dn[i] = mid[i] - band;
+  }
+  return { up, mid, dn };
+}
+
 // ---------------------------------------------------------------- the pack
 // Shifts of the Alligator lines into the future, in bars
 const GATOR_SHIFT = { jaw: 8, teeth: 5, lips: 3 };
@@ -514,6 +737,36 @@ export const PACK_INDICATORS = [
     const ao = zip(sma(med, a), sma(med, b), (x, y) => x - y);
     return zip(ao, sma(ao, c), (x, y) => x - y);
   }, { look: { lines: { ac: { as: 'hist', by: 'rise' } } } }),
+  {
+    // Gator (Bill Williams): the distances between the Alligator lines, taken
+    // shifted as the Alligator draws them — above zero |jaw − teeth|, below zero
+    // −|teeth − lips|. A column is green while its distance grows (or stays) and
+    // red while it shrinks
+    name: 'GATOR', main: false, params: [13, 8, 5], lines: [['up', 'Up'], ['dn', 'Down']],
+    look: { lines: { up: { as: 'hist', by: 'upc' }, dn: { as: 'hist', by: 'dnc' } }, levels: [0] },
+    calc: (bars, p) => {
+      const med = hl2(bars);
+      const [jaw, teeth, lips] = ['jaw', 'teeth', 'lips'].map((key, k) => ago(rma(med, p[k]), GATOR_SHIFT[key]));
+      const up = zip(jaw, teeth, (a, b) => Math.abs(a - b));
+      const dn = zip(teeth, lips, (a, b) => -Math.abs(a - b));
+      const grows = (a) => a.map((x, i) => (has(x) && i && has(a[i - 1]) ? (Math.abs(x) >= Math.abs(a[i - 1]) ? 1 : -1) : null));
+      return rows(bars.length, { up, dn, upc: grows(up), dnc: grows(dn) });
+    },
+  },
+  // OsMA: the MACD line (fast EMA − slow EMA) minus its signal line; the signal is a
+  // simple average of the MACD line, as in the classic terminal version of OsMA
+  pane('OSMA', 'osma', 'OsMA', [12, 26, 9], (bars, [f, s, g]) => {
+    const c = closes(bars);
+    const m = zip(ema(c, f), ema(c, s), (a, b) => a - b);
+    return zip(m, sma(m, g), (a, b) => a - b);
+  }, { look: { lines: { osma: { as: 'hist', by: 'sign' } }, levels: [0] } }),
+  // DeMarker: the average rise of the high over the average rise of the high plus the average
+  // fall of the low, n bars, simple averages; 0 – 1. A window with neither — 0.5 (no side won)
+  pane('DEMARKER', 'dem', 'DeM', [14], (bars, [n]) => {
+    const up = bars.map((b, i) => (i ? Math.max(b.high - bars[i - 1].high, 0) : null));
+    const dn = bars.map((b, i) => (i ? Math.max(bars[i - 1].low - b.low, 0) : null));
+    return zip(sma(up, n), sma(dn, n), (a, b) => (a + b > 0 ? a / (a + b) : 0.5));
+  }, { scale: [0, 1], look: { levels: [0.3, 0.7] } }),
   // Coppock curve: a weighted average of the sum of two rates of change
   pane('COPPOCK', 'cc', 'Coppock', [14, 11, 10], (bars, [a, b, n]) => {
     const c = closes(bars);
@@ -673,6 +926,9 @@ export const PACK_INDICATORS = [
     const adl = bars.map((b) => (acc += b.high > b.low ? (((b.close - b.low) - (b.high - b.close)) / (b.high - b.low)) * (b.volume || 0) : 0));
     return zip(ema(adl, fast), ema(adl, slow), (x, y) => x - y);
   }, { look: { levels: [0] } }),
+  // Market Facilitation Index (Bill Williams): the range of a bar per unit of its volume; a column is
+  // green when the index rose against the bar before, red when it fell. No volume — no value
+  pane('BWMFI', 'bw', 'BW MFI', [], (bars) => bars.map((b) => (b.volume > 0 ? (b.high - b.low) / b.volume : null)), { look: { lines: { bw: { as: 'hist', by: 'rise' } } } }),
   // Force Index: EMA of (close − previous close) × volume
   pane('FORCE', 'fi', 'FI', [13], (bars, [n]) => ema(bars.map((b, i) => (i ? (b.close - bars[i - 1].close) * (b.volume || 0) : null)), n), { look: { levels: [0] } }),
   {
@@ -874,6 +1130,39 @@ export const PACK_INDICATORS = [
     look: { zones: [['asia', 1], ['europe', 2], ['america', 0]] },
     calc: (bars) => (bars.length > 1 && barStep(bars) < DAY ? sessionsAt(bars) : bars.map(() => ({}))),
   },
+  {
+    // ATR range probability: levels k × ATR above and below the anchor of the
+    // period (the previous close or the open of the period), the ATR being the
+    // average true range of whole periods (day, week, ...) known when the period
+    // starts. Next to every level — the share of the past periods in which the
+    // price reached it (the high at or above an upper level, the low at or below
+    // a lower one), counted over completed periods before this one only.
+    name: 'ATRPROB', main: true, params: [14, 1, 0, 25, 50, 75, 100, 100, 1, 1], lines: ATRP_LINES,
+    look: {
+      lines: Object.fromEntries(ATRP_LINES.map(([key]) => [key, key === 'base' ? { as: 'step', color: 'muted', dash: true } : { as: 'step', color: key[0] === 'u' ? 'up' : 'down' }])),
+      colors: ([, , , , , , , , , scheme]) => atrpColors(scheme),
+      labels: true, future: true, tiny: ['base', 'u4', 'd4'],
+    },
+    // opts.source — daily bars of the symbol on an intraday chart (features/atr-daily.js)
+    calc: (bars, [n, anchor, choice, ...rest], opts) => atrRangeProbability(bars, { n, anchor, period: atrpPeriod(choice, barStep(bars)), ks: rest.slice(0, 4), lookback: rest[4], shown: rest[5], source: opts?.source }),
+  },
+  {
+    // Heikin Ashi candles of the RSI and a smoother RSI line (harsi above); the candles are
+    // painted here, their four values stay in the legend and in the scale of the pane
+    name: 'HARSI', main: false, params: [14, 1, 7],
+    lines: [['o', 'O'], ['h', 'H'], ['l', 'L'], ['c', 'C'], ['rsi', 'RSI']],
+    look: {
+      lines: { o: { as: 'hide' }, h: { as: 'hide' }, l: { as: 'hide' }, c: { as: 'hide' }, rsi: { color: 'accent', width: 1.5 } },
+      candles: ['o', 'h', 'l', 'c'], levels: [-20, 0, 20],
+    },
+    calc: (bars, [n, s, m]) => rows(bars.length, harsi(bars, n, s, m)),
+  },
+  {
+    // Nadaraya–Watson envelope from the bars up to each one only (nwEnvelope above)
+    name: 'NWE', main: true, params: [8, 3, 500], lines: [['up', 'UP'], ['mid', 'MID'], ['dn', 'DN']],
+    look: { lines: { up: { color: 'down' }, mid: { color: 'muted', dash: true }, dn: { color: 'up' } }, tiny: ['up', 'dn'] },
+    calc: (bars, [h, mult, win]) => rows(bars.length, nwEnvelope(bars, h, mult, win)),
+  },
 ];
 
 // ---------------------------------------------------------------- settings of every built-in indicator
@@ -891,6 +1180,8 @@ const MULT = ['Multiplier', 0.1, 20, 0.1];
 const DEV = ['Deviations', 0.1, 10, 0.1];
 const REV = ['Reversal, %', 0.1, 50, 0.1];
 const PERIOD = ['Period', ['Auto', 'Day', 'Week', 'Month', 'Year'], 0];
+// A level of ATRPROB in percent of the ATR; 0 — the level is off
+const ATRP_LEVEL = ['% ATR', 0, 300, 5];
 export const INDICATOR_INPUTS = {
   MA: [LEN, LEN, LEN, LEN], EMA: [LEN, LEN, LEN], SMA: [LEN, ['Weight', 1, 100]], BBI: [LEN, LEN, LEN, LEN], BOLL: [['Length', 2, 1000], DEV],
   SAR: [['Start, %', 0.1, 100, 0.1], ['Step, %', 0.1, 100, 0.1], ['Maximum, %', 0.1, 100, 0.1]],
@@ -906,11 +1197,14 @@ export const INDICATOR_INPUTS = {
   VWAPB: [['Period', ['Session', 'Week', 'Month', 'Quarter', 'Year'], 1], ['Band 1', 0, 10, 0.1], ['Band 2', 0, 10, 0.1]], AVWAP: [['Start date', 'date']],
   CHANDELIER: [LEN, MULT], ALLIGATOR: [['Jaw', 1, 500], ['Teeth', 1, 500], ['Lips', 1, 500]], AROON: [LEN], VORTEX: [['Length', 2, 1000]], CHOP: [['Length', 2, 1000]],
   UO: [LEN, LEN, LEN], AC: [FAST, SLOW, AVG], COPPOCK: [['ROC', 1, 500], ['ROC', 1, 500], AVG], DPO: [LEN], KST: [['ROC', 1, 500], ['ROC', 1, 500], ['ROC', 1, 500], ['ROC', 1, 500], SIG],
+  GATOR: [['Jaw', 1, 500], ['Teeth', 1, 500], ['Lips', 1, 500]], OSMA: [FAST, SLOW, SIG], DEMARKER: [LEN], BWMFI: [],
+  HARSI: [LEN, ['Open smoothing', 1, 100], ['RSI line', 1, 1000]], NWE: [['Bandwidth', 0.5, 100, 0.5], MULT, ['Window', 10, 1000]],
   ELDERRAY: [LEN], CMO: [LEN], RVGI: [LEN], CRSI: [['RSI', 1, 100], ['Streak', 1, 100], ['Rank', 2, 500]], FISHER: [['Length', 2, 1000]], STC: [FAST, SLOW, ['Cycle', 2, 500]],
   TSI: [SLOW, FAST, SIG], PPO: [FAST, SLOW, SIG], BOP: [LEN], SQUEEZE: [['Length', 2, 500], DEV, MULT],
   ADL: [], CHO: [FAST, SLOW], FORCE: [LEN], KVO: [FAST, SLOW, SIG], VOSC: [FAST, SLOW], RVOL: [LEN], NVI: [AVG], PVI: [AVG],
   ATRBANDS: [LEN, MULT], NATR: [LEN], PCTB: [['Length', 2, 1000], DEV], BBW: [['Length', 2, 1000], DEV], RVI: [['Length', 2, 1000], AVG], CHV: [LEN, ['ROC', 1, 500]], MASS: [LEN, ['Sum', 1, 500]], UI: [LEN],
-  PIVOT: [['Type', ['Classic', 'Fibonacci', 'Camarilla', 'Woodie'], 1], PERIOD], PREVHLC: [PERIOD], WEEK52: [], AUTOFIB: [REV], ZIGZAG: [REV], FRACTALS: [['Bars a side', 1, 50]], SESSIONS: [],
+  PIVOT: [['Type', ['Classic', 'Fibonacci', 'Camarilla', 'Woodie'], 1], PERIOD], PREVHLC: [PERIOD],
+  ATRPROB: [LEN, ['From', ['Previous close', 'Period open'], 1], PERIOD, ATRP_LEVEL, ATRP_LEVEL, ATRP_LEVEL, ATRP_LEVEL, ['Periods back', 10, 1000], ['Periods shown', 1, 50], ['Colors', ['Green above', 'Red above', 'One color', 'Gray'], 1]], WEEK52: [], AUTOFIB: [REV], ZIGZAG: [REV], FRACTALS: [['Bars a side', 1, 50]], SESSIONS: [],
 };
 export const inputKind = (input) => (Array.isArray(input?.[1]) ? 'choice' : input?.[1] === 'date' ? 'date' : 'number');
 /** One parameter brought into its range; anything that is not a number becomes the default. */
@@ -939,7 +1233,7 @@ export const fitParams = (name, params, defaults) => (INDICATOR_INPUTS[name] || 
 for (const ind of PACK_INDICATORS) {
   const raw = ind.calc;
   const defaults = ind.params;
-  ind.calc = (bars, params) => raw(bars || [], fitParams(ind.name, params?.length ? params : defaults, defaults));
+  ind.calc = (bars, params, opts) => raw(bars || [], fitParams(ind.name, params?.length ? params : defaults, defaults), opts);
 }
 
 // ---------------------------------------------------------------- the painter
@@ -961,7 +1255,12 @@ for (const ind of PACK_INDICATORS) {
 //   of a line next to its last value; ramp: true — lines fade from the first
 //   to the last; future: true — the result's `future` rows are drawn beyond
 //   the last candle; tiny: [keys] — the only lines kept on a tiny pane (the
-//   charts of a 12 or 16 layout), so that the candles stay readable.
+//   charts of a 12 or 16 layout), so that the candles stay readable;
+//   candles: [open, high, low, close keys] — candles of the indicator's own
+//     values (HARSI), green when the close is at or above the open;
+//   colors: (params) → { key: color } — colors of lines that a parameter picks.
+// A result may carry `tags`: { [row.seq]: { key: text } } — the text of a level
+// line in its label and legend instead of its title (ATRPROB: "+50% · 41%").
 // `env` comes from the terminal: tone(name) → CSS color, alpha(color, opacity),
 // font, lineColors, word(text) → translation.
 const precisionFor = (maxAbs) => (!(maxAbs > 0) ? 2 : maxAbs >= 10 ? 2 : maxAbs >= 1 ? 3 : maxAbs >= 0.01 ? 4 : maxAbs >= 0.0001 ? 6 : 8);
@@ -1032,6 +1331,14 @@ export function indicatorTemplate(ind, env) {
     const o = styleOf[key] || {};
     return o.color !== undefined ? tone(o.color) : paletteAt(keys.indexOf(key));
   };
+  // Colors picked by a parameter (look.colors) over the defaults
+  const colorsOf = (indicator) => {
+    if (!look.colors) return defaultColor;
+    const over = look.colors(fitParams(ind.name, indicator?.calcParams?.length ? indicator.calcParams : ind.params, ind.params)) || {};
+    return (key) => (over[key] !== undefined ? tone(over[key]) : defaultColor(key));
+  };
+  // The text of a level line: its tag for the period of the row, or its title
+  const tagOf = (res, row, key, title) => res.tags?.[row.seq]?.[key] ?? title;
 
   function draw({ ctx: g, chart, indicator, bounding, xAxis, yAxis }) {
     const res = indicator.result || [];
@@ -1046,6 +1353,7 @@ export function indicatorTemplate(ind, env) {
     const X = (i) => xAxis.convertToPixel(i);
     const Y = (v) => yAxis.convertToPixel(v);
     const num = (v) => typeof v === 'number' && Number.isFinite(v);
+    const colorOf = colorsOf(indicator);
     g.lineJoin = 'round';
 
     // Background bands of sessions, behind everything already painted
@@ -1106,7 +1414,7 @@ export function indicatorTemplate(ind, env) {
           g.moveTo(X(i) - half, y);
           g.lineTo(X(i) + half, y);
         }
-        g.strokeStyle = defaultColor(key);
+        g.strokeStyle = colorOf(key);
         g.lineWidth = o.width || 1;
         g.setLineDash(o.dash ? [4, 3] : []);
         g.stroke();
@@ -1144,9 +1452,11 @@ export function indicatorTemplate(ind, env) {
           else g.moveTo(X(i), Y(v));
           open = true;
         }
-        g.strokeStyle = defaultColor(key);
+        g.strokeStyle = colorOf(key);
         g.lineWidth = (styleOf[key] || {}).width || 1;
+        if ((styleOf[key] || {}).dash) g.setLineDash([4, 3]);
         g.stroke();
+        g.setLineDash([]);
       }
     }
     // Dots on a level, colored by another value of the row
@@ -1183,6 +1493,33 @@ export function indicatorTemplate(ind, env) {
       g.fillStyle = env.tone(color);
       g.fill();
     }
+    // Candles of the indicator's own values: wicks first, bodies over them, one path per color
+    if (look.candles) {
+      const [ko, kh, kl, kc] = look.candles;
+      const body = Math.max(1, Math.floor((X(1) - X(0)) * 0.6));
+      const half = body / 2;
+      for (const side of ['up', 'down']) {
+        const shown = [];
+        for (let i = from; i < Math.min(to, res.length); i++) {
+          const p = at(i);
+          if (!num(p[ko]) || !num(p[kh]) || !num(p[kl]) || !num(p[kc]) || (p[kc] >= p[ko] ? 'up' : 'down') !== side) continue;
+          shown.push([Math.round(X(i)), Y(p[ko]), Y(p[kh]), Y(p[kl]), Y(p[kc])]);
+        }
+        if (!shown.length) continue;
+        g.beginPath();
+        for (const [x, , yh, yl] of shown) {
+          g.moveTo(x + 0.5, yh);
+          g.lineTo(x + 0.5, yl);
+        }
+        g.strokeStyle = env.tone(side);
+        g.lineWidth = 1;
+        g.stroke();
+        g.beginPath();
+        for (const [x, yo, , , yc] of shown) g.rect(x + 0.5 - half, Math.min(yo, yc), body, Math.max(1, Math.abs(yo - yc)));
+        g.fillStyle = env.tone(side);
+        g.fill();
+      }
+    }
     // Titles of level lines next to their last values: a narrow chart (a phone) keeps them, a low one does not
     if (look.labels && bounding.height >= 150 && bounding.width >= 240) {
       const last = Math.min(res.length, range.to) - 1;
@@ -1197,15 +1534,15 @@ export function indicatorTemplate(ind, env) {
         const y = Y(row[key]) - 2;
         if (!(y > 10 && y < bounding.height) || taken.some((t) => Math.abs(t - y) < 10)) continue;
         taken.push(y);
-        g.fillStyle = defaultColor(key);
-        g.fillText(title, x, y);
+        g.fillStyle = colorOf(key);
+        g.fillText(tagOf(res, row, key, title), x, y);
       }
       taken = null;
     }
     return false;
   }
 
-  const needsDraw = Boolean(steps.length || look.zones || look.fills || look.levels || look.future || look.dots || look.marks || look.labels || look.ramp || look.tiny);
+  const needsDraw = Boolean(steps.length || look.zones || look.fills || look.levels || look.future || look.dots || look.marks || look.labels || look.ramp || look.tiny || look.candles);
   const special = inputs.some((input) => inputKind(input) !== 'number');
   const template = {
     name: ind.name,
@@ -1245,7 +1582,8 @@ export function indicatorTemplate(ind, env) {
       const at = crosshair?.dataIndex;
       const row = res[Number.isInteger(at) && at >= 0 && at < res.length ? at : res.length - 1] || {};
       const digits = chart.getSymbol?.()?.pricePrecision ?? 2;
-      out.legends = narrow ? [] : steps.filter(([key]) => typeof row[key] === 'number').map(([key, title]) => ({ title: { text: `${title}: `, color: defaultColor(key) }, value: { text: row[key].toFixed(digits), color: defaultColor(key) } }));
+      const colorOf = colorsOf(indicator);
+      out.legends = narrow ? [] : steps.filter(([key]) => typeof row[key] === 'number').map(([key, title]) => ({ title: { text: `${tagOf(res, row, key, title)}: `, color: colorOf(key) }, value: { text: row[key].toFixed(digits), color: colorOf(key) } }));
     }
     return out;
   };

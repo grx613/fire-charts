@@ -14,6 +14,7 @@
 //     built into the engine (the same formulas, checked against the engine's
 //     output bar by bar in the tests).
 import { EXTRA_INDICATORS, avpCalc, heikinAshi, periodOf, volumeCalc } from './calc.js';
+import { bandOf } from './linegeo.js';
 
 /** Bounds of a rule: what a normalizer keeps and a checker works with. */
 export const RULE_LIMITS = { bars: 700, params: 16, name: 16, note: 120, title: 40, text: 80, signals: 16 };
@@ -91,8 +92,15 @@ export function closedCount(bars, tf, now = Date.now()) {
 // name → what the drawing is for an alert. `line` — the price crosses it;
 // `band` — the price enters or leaves the space between two borders.
 //   reach: 'all' — endless both ways; 'right' — from its first point on (a
-//   segment is watched along its continuation to the right); 'ray' — from the
-//   first point towards the second; 'span' — between its points only.
+//   segment is watched along its continuation to the right); 'left' — up to
+//   its last point; 'ray' — from the first point towards the second; 'span' —
+//   between its points only.
+//   ends: the user chooses the sides (a channel: features/channels.js) — the
+//   figure of the rule says it, fig.l = 1 — on to the left, fig.r = 0 — not on
+//   to the right; without them the channel goes on to the right only (reachOf).
+//   An array [left, right] gives another default: the rectangle ends at its
+//   points ([0, 0]) unless its settings say "Extend left / right" (fig.l = 1,
+//   fig.r = 1).
 export const FIGURES = {
   segment: { points: 2, kind: 'line', reach: 'right' },
   rayLine: { points: 2, kind: 'line', reach: 'ray' },
@@ -101,15 +109,47 @@ export const FIGURES = {
   priceLine: { points: 1, kind: 'line', reach: 'right', flat: true },
   horizontalRayLine: { points: 2, kind: 'line', reach: 'ray', flat: true },
   horizontalSegment: { points: 2, kind: 'line', reach: 'right', flat: true },
-  parallelStraightLine: { points: 3, kind: 'band', reach: 'all', mirror: false },
-  priceChannelLine: { points: 3, kind: 'band', reach: 'all', mirror: true },
-  rect: { points: 2, kind: 'band', reach: 'span', box: true },
+  parallelStraightLine: { points: 3, kind: 'band', reach: 'right', ends: true, mirror: false },
+  priceChannelLine: { points: 3, kind: 'band', reach: 'right', ends: true, mirror: true },
+  rect: { points: 2, kind: 'band', reach: 'span', box: true, ends: [0, 0] },
+  // features/trendtools.js: the info line and the trend angle are trend lines, the cross line —
+  // a horizontal line through its point
+  infoLine: { points: 2, kind: 'line', reach: 'right' },
+  trendAngle: { points: 2, kind: 'line', reach: 'right' },
+  crossLine: { points: 1, kind: 'line', reach: 'all', flat: true },
+  // pair: the band lies between two segments of linegeo.js (bandOf) — channels with sides of their
+  // own (features/trendtools.js) and pitchforks between their outer tines (features/pitchforks.js)
+  flatChannel: { points: 3, kind: 'band', reach: 'right', ends: true, pair: true },
+  disjointChannel: { points: 3, kind: 'band', reach: 'right', ends: true, pair: true },
+  // levels: the band is between the tines of the outermost level the drawing shows — fig.k (no field — 1)
+  pitchfork: { points: 3, kind: 'band', reach: 'right', pair: true, levels: true },
+  schiffPitchfork: { points: 3, kind: 'band', reach: 'right', pair: true, levels: true },
+  modSchiffPitchfork: { points: 3, kind: 'band', reach: 'right', pair: true, levels: true },
+  insidePitchfork: { points: 3, kind: 'band', reach: 'right', pair: true, levels: true },
 };
+/** The sides a drawing goes on to when its rule says nothing: [left, right], 1 — on (a channel: to the right). */
+export const endsDefault = (def) => (Array.isArray(def?.ends) ? def.ends : [0, 1]);
 export const figureKind = (name) => (Object.hasOwn(FIGURES, name) ? FIGURES[name].kind : null);
+/**
+ * How far a drawing goes, as the chart draws it: the `reach` of its tool, and
+ * for a tool with `ends` (a channel) — the sides the user switched on, from
+ * fig.l / fig.r: 'all', 'right' (the default), 'left' or 'span'. null — not a
+ * drawing an alert knows.
+ */
+export function reachOf(fig) {
+  const def = Object.hasOwn(FIGURES, fig?.n) ? FIGURES[fig.n] : null;
+  if (!def) return null;
+  if (!def.ends) return def.reach;
+  const [l0, r0] = endsDefault(def);
+  const left = (fig.l ?? l0) === 1;
+  const right = (fig.r ?? r0) === 1;
+  return left ? (right ? 'all' : 'left') : right ? 'right' : 'span';
+}
 
 /**
  * A drawing as a function of the bar number. `fig` is the saved form of a
- * drawing, { n, p: [[timestamp, price], …] }; `log` — the chart has a
+ * drawing, { n, p: [[timestamp, price], …], l?, r? } (l, r — the sides of a
+ * channel, see reachOf); `log` — the chart has a
  * logarithmic scale. Returns null for a drawing an alert cannot follow (an
  * unknown tool, too few points, a vertical line), otherwise
  *   { kind: 'line', at(i) → price | null, from, to }
@@ -131,17 +171,22 @@ export function figureAt(fig, bars, tf, log = false) {
   if (needTime && times.some((t) => t === null)) return null;
   const idx = times.map((t) => (t === null ? 0 : barIndex(bars, t, tf)));
   const y = vals.map(f);
+  // The ends of a drawing are its first two points: the third point of a channel sets only its width
+  const ends = idx.slice(0, 2);
+  const reach = reachOf(fig);
   let from = null;
   let to = null;
-  if (def.reach === 'right') from = Math.min(...idx);
-  else if (def.reach === 'span') {
-    from = Math.min(...idx);
-    to = Math.max(...idx);
-  } else if (def.reach === 'ray') {
+  if (reach === 'right') from = Math.min(...ends);
+  else if (reach === 'left') to = Math.max(...ends);
+  else if (reach === 'span') {
+    from = Math.min(...ends);
+    to = Math.max(...ends);
+  } else if (reach === 'ray') {
     if (idx[1] > idx[0]) from = idx[0];
     else to = idx[0];
   }
   const inside = (i) => (from === null || i >= from) && (to === null || i <= to);
+  if (def.pair) return pairBand(fig.n, idx, y, reach, g, fig.k ?? 1);
   if (def.box) {
     const band = [Math.min(vals[0], vals[1]), Math.max(vals[0], vals[1])];
     return { kind: 'band', from, to, at: (i) => (inside(i) ? band : null) };
@@ -159,6 +204,33 @@ export function figureAt(fig, bars, tf, log = false) {
   const hi = def.mirror ? Math.abs(d) : Math.max(0, d);
   if (lo === hi) return null;
   return { kind: 'band', from, to, at: (i) => (inside(i) ? [g(base(i) + lo), g(base(i) + hi)] : null) };
+}
+
+/**
+ * A band between two segments of linegeo.js (bandOf) in (bar number, price)
+ * space: a pitchfork between its outer tines, a flat or a disjoint channel
+ * between its lines. `reach` — as reachOf says: 'right' — from the left end of
+ * the segments on, 'span' — between their ends, 'left', 'all'. null — a
+ * segment upright in time (no price at a bar) or not such a drawing.
+ */
+function pairBand(name, idx, y, reach, g, level = 1) {
+  const segs = bandOf(name, idx.map((x, k) => ({ x, y: y[k] })), level);
+  if (!segs || segs.some((s) => s.a.x === s.b.x)) return null;
+  const lo = Math.min(...segs.map((s) => Math.min(s.a.x, s.b.x)));
+  const hi = Math.max(...segs.map((s) => Math.max(s.a.x, s.b.x)));
+  const from = reach === 'right' || reach === 'span' ? lo : null;
+  const to = reach === 'left' || reach === 'span' ? hi : null;
+  const val = (s, i) => s.a.y + ((s.b.y - s.a.y) / (s.b.x - s.a.x)) * (i - s.a.x);
+  return {
+    kind: 'band',
+    from,
+    to,
+    at: (i) => {
+      if ((from !== null && i < from) || (to !== null && i > to)) return null;
+      const [p, q] = segs.map((s) => val(s, i));
+      return p === q ? null : [g(Math.min(p, q)), g(Math.max(p, q))];
+    },
+  };
 }
 
 // ---------------------------------------------------------------- indicators built into the engine
@@ -851,7 +923,20 @@ export function cleanRule(raw) {
       p.push([ts, v]);
     }
     if (raw.log && p.some((pt) => !(pt[1] > 0))) return null;
-    const rule = { t: 'draw', op: raw.op, fig: { n: raw.fig.n, p } };
+    const fig = { n: raw.fig.n, p };
+    // The sides of a channel or a rectangle: kept only where they differ from the default of the
+    // tool (endsDefault: a channel — on to the right only, a rectangle — neither)
+    if (def.ends) {
+      const [l0, r0] = endsDefault(def);
+      const bitOf = (v) => (v === 1 || v === true ? 1 : v === 0 || v === false ? 0 : null);
+      const l = bitOf(raw.fig.l);
+      const r = bitOf(raw.fig.r);
+      if (l !== null && l !== l0) fig.l = l;
+      if (r !== null && r !== r0) fig.r = r;
+    }
+    // The level of a pitchfork's band (features/pitchforks.js): kept only where it is not 1
+    if (def.levels && Number.isFinite(raw.fig.k) && raw.fig.k > 0 && raw.fig.k <= 10 && raw.fig.k !== 1) fig.k = Math.round(raw.fig.k * 1e6) / 1e6;
+    const rule = { t: 'draw', op: raw.op, fig };
     if (raw.log) rule.log = 1;
     return rule;
   }
@@ -1002,7 +1087,10 @@ const opOf = (rule) => (rule.t === 'sig' ? 'sig' : rule.op);
  *   alert  { rule, intra?, repeat?, seen?, lastAt? } — `seen` is the time of the last
  *          complete bar already checked, `lastAt` — of the bar it last fired on;
  *          `repeat` — with `intra`, the bar in progress may fire on every check,
- *          not once per bar (a script's signal that asks for it)
+ *          not once per bar: the user's "every minute while it holds, until the bar
+ *          closes" or a script's signal that asks for it. How often the checks come
+ *          is the host's business (the site: about once a minute); once the bar
+ *          closes, or the rule stops holding on it, nothing repeats
  *   bars   the series of the alert's interval, oldest first; the close of the
  *          last bar is the current price while that bar is not complete
  *   closed how many bars are complete (closedCount)

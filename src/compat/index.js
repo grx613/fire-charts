@@ -24,6 +24,7 @@ import { compileProgram, newFrame } from './compiler.js';
 import { LIMITS, ERRORS, fail, report, ScriptError } from './errors.js';
 import { outColor, normColor } from './values.js';
 import { guessInterval, intervalOf } from './lib/core.js';
+import { sessionDays } from './lib/time.js';
 import { runWithRequests, findRequests, symbolInfoOf, pineOf } from './lib/request.js';
 import { logsOf } from './lib/log.js';
 import { startBroker } from './lib/strategy.js';
@@ -246,6 +247,8 @@ function runPlan(plan, exposed, bars, given, options = {}, inner = null) {
   else if (!own && typeof opt.timezone === 'string' && opt.timezone) sym.timezone = opt.timezone.slice(0, 64);
   const spec = (x) => (typeof x === 'string' && x.length <= 300 ? x : null);
   sym.hours = { regular: spec(ses.hours), extended: spec(ses.extended) };
+  // Days the exchange does not trade and its short days (lib/time.js, sessionDays): not in a session string
+  sym.days = sessionDays(ses);
   if (sym.session !== 'extended') sym.session = 'regular';
   const o = plan.outputs;
   const out = {

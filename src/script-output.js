@@ -248,6 +248,8 @@ function normObjects(raw, count) {
     const tip = cleanLines(o.tooltip);
     if (tip) label.tooltip = tip;
     for (const k of ['mono', 'bold', 'italic']) if (o[k] === true) label[k] = true;
+    // A bare text outlined with `color` (the text itself in `textColor`)
+    if (o.outline === true && label.shape === 'text') label.outline = true;
     labels.push(withId(o, label));
   }
   const lines = [];
@@ -320,6 +322,9 @@ function normObjects(raw, count) {
       if (rows > 1) cell.rows = rows;
       if (typeof c.w === 'number' && c.w > 0 && c.w <= 100) cell.w = c.w;
       if (typeof c.h === 'number' && c.h > 0 && c.h <= 100) cell.h = c.h;
+      // A hint under the pointer over the cell, as at a label
+      const tip = cleanLines(c.tooltip);
+      if (tip) cell.tooltip = tip;
       textStyle(c, cell);
       // A number is formatted by the chart, in the language of the page
       if (num(c.value) !== null || c.value === null) {

@@ -4,7 +4,7 @@
 // the datafeed for as many base bars as a chunk needs. The core loads this
 // file on demand, with the first custom interval (fire-charts.js, feedBars).
 // No DOM here: the same file runs in Node tests.
-import { parseTf } from './intervals.js';
+import { parseTf, zoneOffset } from './intervals.js';
 
 const MIN = 60_000;
 const DAY = 86_400_000;
@@ -19,34 +19,6 @@ const openMs = (open) => {
   const m = /^(\d{1,2}):(\d{2})$/.exec(String(open || ''));
   return m ? Math.min(1439, Number(m[1]) * 60 + Number(m[2])) * MIN : 0;
 };
-// What to add to a UTC time to get the wall clock of the zone, ms. Asked once
-// per half an hour of data: zones change their offset on such a boundary
-const zones = new Map();
-function zoneOffset(tz, t) {
-  if (!tz || tz === 'UTC') return 0;
-  let z = zones.get(tz);
-  if (z === undefined) {
-    try {
-      z = { fmt: new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }), memo: new Map() };
-    } catch {
-      z = null;
-    }
-    zones.set(tz, z);
-  }
-  if (!z) return 0;
-  const slot = Math.floor(t / 1_800_000);
-  let off = z.memo.get(slot);
-  if (off === undefined) {
-    const at = slot * 1_800_000;
-    const p = {};
-    for (const x of z.fmt.formatToParts(new Date(at))) p[x.type] = Number(x.value);
-    off = Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second) - at;
-    if (z.memo.size > 4000) z.memo.clear();
-    z.memo.set(slot, off);
-  }
-  return off;
-}
-
 /**
  * The place of a bar that opens at `t` on the grid of `tf`: `key` — the same
  * for every base bar of one bar, `start` — the time the bar opens, `group` —
