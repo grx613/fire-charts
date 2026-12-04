@@ -8,7 +8,7 @@ the things charting platforms usually keep behind a subscription.
 
 ![FiRe Charts: four charts with indicators, a watchlist and the drawing toolbar](docs/img/trading.png)
 
-**[Live demo](https://fire.bothub.chat/en/developers#demo)** — the library running in your browser,
+**[Live demo](https://fire.bothub.chat/en/trading)** — the library running in your browser,
 nothing to install.
 
 - **Free, MIT-0.** Use it in commercial products, modify it, ship it. No attribution,

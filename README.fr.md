@@ -9,7 +9,7 @@ d'habitude aux abonnés.
 
 ![FiRe Charts : quatre graphiques avec indicateurs, une liste de surveillance et la barre de dessin](docs/img/trading.png)
 
-**[Démo en direct](https://fire.bothub.chat/fr/developers#demo)** — la bibliothèque à l'œuvre dans votre navigateur,
+**[Démo en direct](https://fire.bothub.chat/fr/trading)** — la bibliothèque à l'œuvre dans votre navigateur,
 rien à installer.
 
 - **Gratuit, licence MIT-0.** Utilisez-la dans des produits commerciaux, modifiez-la,

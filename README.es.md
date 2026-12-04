@@ -8,7 +8,7 @@ tus datos y obtienes pestañas, varios gráficos en pantalla, 99 herramientas de
 
 ![FiRe Charts: cuatro gráficos con indicadores, una lista de seguimiento y la barra de dibujo](docs/img/trading.png)
 
-**[Demo en vivo](https://fire.bothub.chat/es/developers#demo)** — la biblioteca funcionando en tu navegador,
+**[Demo en vivo](https://fire.bothub.chat/es/trading)** — la biblioteca funcionando en tu navegador,
 sin instalar nada.
 
 - **Gratis, licencia MIT-0.** Úsala en productos comerciales, modifícala, distribúyela. Sin
