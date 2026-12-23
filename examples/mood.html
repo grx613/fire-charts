@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FiRe Charts — daily mentions and tone under the candles</title>
+  <link rel="stylesheet" href="../src/fire-charts.css">
+  <style>
+    html, body { margin: 0; height: 100%; background: #f4f6fa; }
+    #chart { height: 100vh; border-radius: 0; border: 0; }
+  </style>
+</head>
+<body>
+  <div id="chart"></div>
+  <script src="../vendor/klinecharts.min.js"></script>
+  <script type="module">
+    import { createFireChart } from '../src/fire-charts.js';
+
+    // Candles: a public exchange API, no key (as in binance.html).
+    // Mentions and tone: /mood of examples/mood-server.mjs, which holds the key.
+    //   ASSETFEED_API_KEY=... node examples/mood-server.mjs
+    const API = 'https://api.binance.com/api/v3';
+    const TF = { '1h': '1h', '4h': '4h', '1d': '1d', '1w': '1w' };
+    const PAIRS = { BTCUSDT: ['Bitcoin', 'bitcoin'], ETHUSDT: ['Ethereum', 'ethereum'], SOLUSDT: ['Solana', 'solana'], XRPUSDT: ['XRP', 'xrp'], DOGEUSDT: ['Dogecoin', 'dogecoin'], ADAUSDT: ['Cardano', 'cardano'] };
+
+    const datafeed = {
+      resolveSymbol: async (ref) => (PAIRS[ref] ? { ref, sym: ref.replace(/USDT$/, ''), name: PAIRS[ref][0], tfs: Object.keys(TF), tf: '1d', tag: 'USDT' } : null),
+      getBars: async ({ symbol, tf, before, limit }) => {
+        const n = Math.min(1000, limit);
+        const url = `${API}/klines?symbol=${symbol.ref}&interval=${TF[tf]}&limit=${n}${before ? `&endTime=${before - 1}` : ''}`;
+        const rows = await (await fetch(url)).json();
+        if (!Array.isArray(rows)) throw new Error('no data');
+        return {
+          bars: rows.map((r) => ({ timestamp: r[0], open: +r[1], high: +r[2], low: +r[3], close: +r[4], volume: +r[5] })),
+          more: rows.length === n,
+        };
+      },
+      searchSymbols: async (q) =>
+        Object.entries(PAIRS)
+          .filter(([ref, [name]]) => `${ref} ${name}`.toLowerCase().includes(q.toLowerCase()))
+          .map(([ref, [name]]) => ({ ref, name, tag: 'USDT' })),
+    };
+
+    window.chart = await createFireChart(document.getElementById('chart'), {
+      datafeed,
+      defaults: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
+      theme: 'light',
+      storageKey: 'fire-charts-mood',
+      providers: {
+        mood: async ({ ref }) => {
+          if (!PAIRS[ref]) return null;
+          const res = await fetch(`/mood?class=crypto&id=${PAIRS[ref][1]}`);
+          if (!res.ok) {
+            // The server says why; the legend of the pane shows it
+            const why = (await res.json().catch(() => null))?.error;
+            throw Object.assign(new Error(`mood ${res.status}`), { userMessage: why });
+          }
+          return res.json();
+        },
+      },
+    });
+    window.chart.mood.show();
+  </script>
+</body>
+</html>
