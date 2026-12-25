@@ -530,6 +530,7 @@ switched off with `features: { <name>: false }`.
 | `live` | The live last candle: between the refreshes of the bars your live prices move the last candle at once and open the next one by the time of the price | `{ maxRefs: 16, alignMs: 60000 }` — see [Live last candle](#live-last-candle-providerslive). Needs `providers.live` and `live` in the symbol info |
 | `osc-levels` | Levels and zones of oscillators: RSI 70 / 50 / 30, Stochastic and MFI 80 / 50 / 20, Williams %R −20 / −50 / −80, CCI ±100 — dashed levels, a light band between them, a fill between the line and the level only where the line is beyond it (overbought — the up color, oversold — the down color), a scale that follows the line with the levels always inside (0–100, −100–0), an optional moving average of RSI; all of it in the settings window of the indicator, none of the fills on a small chart | — See [Indicators on a chart](#indicators-on-a-chart). Off — plain lines, as before |
 | `open-interest` | Open interest in a pane under the chart: the indicator `OI` draws the numbers your source gives as lines, a view per group of traders | — See [Open interest](#open-interest-providersopeninterest). Needs `providers.openInterest`. Loads on demand |
+| `mood` | Mentions and tone under a daily chart: the indicator `MOOD` draws how often people wrote about the symbol and the tone of the posts | — See [Mentions and tone](#mentions-and-tone-providersmood). Needs `providers.mood` |
 | `values` | The last values of indicator lines on the price scale of their pane, a label in the color of the line; the labels step aside from each other and from the label of the price, none on a small chart | — See [Indicators on a chart](#indicators-on-a-chart). Off — no labels. Loads on demand, right after the first chart |
 | `maximize` | A double click (double tap) on a pane unfolds it — an indicator pane over the whole chart, the price pane over the panes of indicators, a chart of a layout over the whole layout; the same again folds it back | — See [Indicators on a chart](#indicators-on-a-chart). Loads on demand, right after the first chart |
 | `pick` | A click (a tap) on a line of an indicator — over the price or in its pane, with the legends folded too — picks the indicator: marks along the line and a little menu “Settings · Hide · Remove” next to the pointer; a double click opens the settings window; Esc lets it go, Delete removes it. A drawing under the pointer wins | — See [Indicators on a chart](#indicators-on-a-chart). Loads on demand, right after the first chart |
@@ -671,6 +672,47 @@ five minutes (30 seconds on intraday charts); `chart.openInterest.refresh()` (on
 loaded; `chart['open-interest'].load()` loads it) asks at once.
 Pure helpers: `normOi(answer)`, `mergeOi(prev, next)`, `alignRows(bars, rows, until)`, `oiText(v, unit)`, `oiNotes`, `oiExplain` —
 `features/open-interest.js`.
+
+### Mentions and tone (`providers.mood`)
+
+The indicator `MOOD` (Indicators → Volume, module `mood`) draws a pane under a **1D** chart:
+bars — how often people wrote about the symbol that day, a line — the tone of those posts on
+its own scale from 0 (bottom) to 100 (top), the dashed line is 50. The numbers come from your
+source:
+
+```js
+createFireChart(el, {
+  providers: {
+    // ref of the chart and what datafeed.resolveSymbol() returned for it
+    mood: async ({ ref, info }) => ({
+      mentions: [{ date: '2026-03-09', value: 420 }],   // UTC days
+      tone: [{ date: '2026-03-09', value: null }],      // 0…100; null — not known
+    }),                                                 // or null — nothing for this symbol
+  },
+});
+```
+
+A daily candle gets the values of the day it covers. A chart
+without weekend candles (stocks) does not show the weekend days. A `null` and a day that is missing are
+"not known": no bar, a break in the line, never a zero. Away from the crosshair the legend
+shows the newest day there is, with its date, so a source that is a day or two behind reads
+right. In a [bar replay](#bar-replay) a day shows only once it is over. Other intervals are not
+asked for. An answer is asked again after an hour, after a failure — in five minutes. When the
+provider throws an error with a string `userMessage`, the legend shows that text.
+`chart.mood.show()` puts the pane on the active chart, `chart.mood.refresh()` asks at once.
+
+`examples/mood.html` is a complete source: candles from a public exchange API, mentions and
+tone from the [AssetFeed Market Data API](https://assetfeed.com/market-data/api?utm_source=github&utm_medium=pr&utm_campaign=integrations&utm_content=fire-charts) through
+`examples/mood-server.mjs`, which keeps your key off the page and asks for the last 7 days (`ASSETFEED_DAYS` changes that:
+3, 7, 14, 30, 90, 180 or 365, as far as your key covers them):
+
+```sh
+ASSETFEED_API_KEY=... node examples/mood-server.mjs
+# http://localhost:8080/examples/mood.html
+```
+
+Pure helpers: `normMood(answer)`, `alignMood(bars, days, until)`, `dayOf(timestamp)` —
+`features/mood.js`.
 
 ### Volume profile
 

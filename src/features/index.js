@@ -30,3 +30,4 @@ export { default as keys } from './keys.js';
 export { default as windows } from './windows.js';
 export { default as tabDrag } from './tab-drag.js';
 export { default as priceLine } from './price-line.js';
+export { default as mood } from './mood.js';
